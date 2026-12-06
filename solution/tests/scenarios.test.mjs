@@ -491,6 +491,26 @@ test('Live-run regression: Claude Code\'s own CLAUDE_CODE_SESSION_ID is not a se
   assert.doesNotMatch(engramBytes(dir), new RegExp(secret));
 });
 
+test('Live-test regression: PWD = project path does not stop failure learning for `cd "<project>" && …` commands', async () => {
+  // Found in a live run: Claude Code runs hooks with PWD/OLDPWD/INIT_CWD set to the project, the firewall held
+  // that path as a known secret, and every command Claude prefixed with `cd "<project>" &&` was skipped.
+  const dir = tmpProject({ files: { 'scripts/smoke.sh': 'x\n', 'scripts/start-stub.sh': 'x\n' } });
+  const E = await engine(dir);
+  const secret = ['Zk3', 'qP9', 'vR2', 'mW7', 'xL4'].join('');
+  const fwd = dir.split(path.sep).join('/');
+  const env = { PWD: fwd, OLDPWD: fwd, INIT_CWD: dir, SSH_AUTH_SOCK: `${fwd}/agent.sock`, ORDERS_API_TOKEN: secret, ENGRAM_DEBUG: '1' };
+  const cd = `cd "${dir.replace(/\\/g, '/')}" && `;
+  const f = hook(dir, 'PostToolUseFailure', { session_id: 'P1', tool_name: 'Bash', tool_input: { command: `${cd}bash scripts/smoke.sh` }, error: 'curl: (7) Failed to connect to localhost port 4310: Connection refused' }, env);
+  assert.equal(f.stderr, '');
+  hook(dir, 'PostToolUse', { session_id: 'P1', tool_name: 'Bash', tool_input: { command: `${cd}bash scripts/start-stub.sh` }, tool_response: { stdout: 'started', stderr: '' } }, env);
+  const ok = hook(dir, 'PostToolUse', { session_id: 'P1', tool_name: 'Bash', tool_input: { command: `${cd}bash scripts/smoke.sh` }, tool_response: { stdout: 'smoke ok', stderr: '' } }, env);
+  assert.match(ctxOf(ok), /learned from this failure/);
+  assert.match(E.load(dir).memories.find((m) => m.type === 'lesson').statement, /`bash scripts\/smoke.sh` failed here \(connection refused: port 4310\)/);
+  // A real secret in the environment is still refused.
+  hook(dir, 'PostToolUseFailure', { session_id: 'P1', tool_name: 'Bash', tool_input: { command: `curl -H "x-token: ${secret}" localhost` }, error: 'Exit code 7' }, env);
+  assert.doesNotMatch(engramBytes(dir), new RegExp(secret));
+});
+
 test('Live-run regression: real Claude Code tool_use ids (toolu_01…) do not stop a violation from being counted', async () => {
   // Found in a live run: the raw id was stored in seenEvents, the firewall refused it as token-like,
   // and the fail-open gateway silently skipped the reminder and the violation count.

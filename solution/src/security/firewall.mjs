@@ -101,7 +101,11 @@ function looksLikeRandomToken(tok) {
 
 const SECRET_NAME_RE = /(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private|credential|auth|dsn|session|cookie|signing|salt)/i;
 
-const ID_LIKE_ENV = /(?:^|_)(?:ID|IDS|UUID|DIR|DIRS|PATH|HOME|ROOT|FILE|NAME|HOST|PORT|VERSION|ENTRYPOINT|MODE|SHELL|LANG|LOCALE|TZ|URL|URI|ENDPOINT)$/i;
+const ID_LIKE_ENV = /(?:^|_)(?:ID|IDS|UUID|DIR|DIRS|PATH|HOME|ROOT|FILE|NAME|HOST|PORT|VERSION|ENTRYPOINT|MODE|SHELL|LANG|LOCALE|TZ|URL|URI|ENDPOINT|PWD|CWD)$/i;
+// A filesystem location in the environment (PWD, OLDPWD, INIT_CWD, a socket path) is not a credential.
+// Found live: Claude Code runs hooks with PWD set to the project, and Claude prefixes commands with
+// `cd "<project>" &&`, so treating PWD as a secret silently disabled failure learning.
+const ENV_PATH_VALUE = /^(?:[A-Za-z]:[\\/]|\/|~[\\/]|\\\\)[^\n]*$/;
 let knownValues = null; // Map<value, source name>, in memory only
 let knownValuesRoot = null;
 
@@ -133,7 +137,7 @@ export function loadKnownValues(projectRoot) {
   // Environment variables named as identifiers or locations are not credentials, even when
   // their name contains "session" or "token": Claude Code itself sets CLAUDE_CODE_SESSION_ID,
   // and ENGRAM must be able to store the session id it is given. `.env` values stay strict.
-  for (const [k, v] of Object.entries(process.env)) if (!ID_LIKE_ENV.test(k)) consider(`env:${k}`, v);
+  for (const [k, v] of Object.entries(process.env)) if (!ID_LIKE_ENV.test(k) && !ENV_PATH_VALUE.test(String(v || '').trim())) consider(`env:${k}`, v);
   if (projectRoot) {
     let names = [];
     try { names = fs.readdirSync(projectRoot); } catch { /* ignore */ }
