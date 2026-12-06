@@ -10,7 +10,7 @@
 //  - .engram/ contains its own .gitignore ("*"), so the project's ignore files are never edited.
 import fs from 'node:fs';
 import path from 'node:path';
-import { scanValue, loadKnownValues } from '../security/firewall.mjs';
+import { scanValue, loadKnownValues, knownValueSource } from '../security/firewall.mjs';
 import { toplevel, rootCommit } from './git.mjs';
 import { nowIso, readJson } from './util.mjs';
 
@@ -103,11 +103,21 @@ export class SecretRejected extends Error {
   constructor(reason, field) { super(`refused: content looks like a credential (${reason})`); this.reason = reason; this.field = field; }
 }
 
+/** For ENGRAM_DEBUG only: which field and which known variable NAME matched (never a value). */
+function rejection(scan, value) {
+  const e = new SecretRejected(scan.reason, scan.field);
+  if (process.env.ENGRAM_DEBUG && scan.reason === 'known-secret-value') {
+    const walk = (v) => { if (typeof v === 'string') return knownValueSource(v); if (v && typeof v === 'object') { for (const x of Object.values(v)) { const r = walk(x); if (r) return r; } } return null; };
+    e.message += ` at ${scan.field}, matching ${walk(value) || '?'}`;
+  }
+  return e;
+}
+
 /** Write a JSON file atomically after a firewall scan. Used for every file ENGRAM persists. */
 export function safeWriteJson(root, name, value) {
   loadKnownValues(root);
   const scan = scanValue(value);
-  if (!scan.ok) throw new SecretRejected(scan.reason, scan.field);
+  if (!scan.ok) throw rejection(scan, value);
   const dir = ensureDir(root);
   const file = path.join(dir, name);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -120,7 +130,7 @@ export function safeWriteJson(root, name, value) {
 export function safeWriteText(root, name, text) {
   loadKnownValues(root);
   const scan = scanValue(text);
-  if (!scan.ok) throw new SecretRejected(scan.reason, scan.field);
+  if (!scan.ok) throw rejection(scan, text);
   const file = path.join(ensureDir(root), name);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);

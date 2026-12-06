@@ -101,7 +101,8 @@ function looksLikeRandomToken(tok) {
 
 const SECRET_NAME_RE = /(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private|credential|auth|dsn|session|cookie|signing|salt)/i;
 
-let knownValues = null; // Set<string>, in memory only
+const ID_LIKE_ENV = /(?:^|_)(?:ID|IDS|UUID|DIR|DIRS|PATH|HOME|ROOT|FILE|NAME|HOST|PORT|VERSION|ENTRYPOINT|MODE|SHELL|LANG|LOCALE|TZ|URL|URI|ENDPOINT)$/i;
+let knownValues = null; // Map<value, source name>, in memory only
 let knownValuesRoot = null;
 
 function parseEnvFile(text) {
@@ -124,12 +125,15 @@ function isTrivialValue(v) {
 /** Load comparison values (memory only). Safe to call repeatedly. */
 export function loadKnownValues(projectRoot) {
   if (knownValues && knownValuesRoot === projectRoot) return knownValues;
-  const vals = new Set();
+  const vals = new Map();
   const consider = (name, v) => {
     if (typeof v !== 'string' || isTrivialValue(v)) return;
-    if (SECRET_NAME_RE.test(name) || (v.length >= 12 && entropy(v) >= 3.5)) vals.add(v);
+    if (SECRET_NAME_RE.test(name) || (v.length >= 12 && entropy(v) >= 3.5)) vals.set(v, name);
   };
-  for (const [k, v] of Object.entries(process.env)) consider(k, v);
+  // Environment variables named as identifiers or locations are not credentials, even when
+  // their name contains "session" or "token": Claude Code itself sets CLAUDE_CODE_SESSION_ID,
+  // and ENGRAM must be able to store the session id it is given. `.env` values stay strict.
+  for (const [k, v] of Object.entries(process.env)) if (!ID_LIKE_ENV.test(k)) consider(`env:${k}`, v);
   if (projectRoot) {
     let names = [];
     try { names = fs.readdirSync(projectRoot); } catch { /* ignore */ }
@@ -138,13 +142,20 @@ export function loadKnownValues(projectRoot) {
       try {
         const st = fs.statSync(path.join(projectRoot, n));
         if (!st.isFile() || st.size > 256 * 1024) continue;
-        for (const [k, v] of parseEnvFile(fs.readFileSync(path.join(projectRoot, n), 'utf8'))) consider(k, v);
+        for (const [k, v] of parseEnvFile(fs.readFileSync(path.join(projectRoot, n), 'utf8'))) consider(`${n}:${k}`, v);
       } catch { /* unreadable: ignore */ }
     }
   }
   knownValues = vals;
   knownValuesRoot = projectRoot;
   return vals;
+}
+
+/** Debug aid: the NAME (never the value) of the known value a string contains. */
+export function knownValueSource(s) {
+  if (!knownValues || typeof s !== 'string') return null;
+  for (const [v, name] of knownValues) if (s.includes(v)) return name;
+  return null;
 }
 
 /** For tests: forget cached values. */
@@ -163,11 +174,11 @@ export function scanString(s) {
   const toks = s.match(TOKEN_RE) || [];
   for (const t of toks) if (looksLikeRandomToken(t)) return 'high-entropy-token';
   if (knownValues) {
-    for (const v of knownValues) if (s.includes(v)) return 'known-secret-value';
+    for (const v of knownValues.keys()) if (s.includes(v)) return 'known-secret-value';
   }
   // Encoded forms of known values (base64 / reversed) are equally unacceptable.
   if (knownValues && knownValues.size && /[A-Za-z0-9+/]{12,}={0,2}/.test(s)) {
-    for (const v of knownValues) {
+    for (const v of knownValues.keys()) {
       const b64 = Buffer.from(v).toString('base64').replace(/=+$/, '');
       if (b64.length >= 8 && s.includes(b64)) return 'encoded-secret-value';
     }

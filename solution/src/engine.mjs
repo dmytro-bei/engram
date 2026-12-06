@@ -1,6 +1,7 @@
 // Cognitive orchestrator: the operations hooks, the MCP server and the CLI share.
 // Each operation decides which roles it needs; none runs all of them.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, safeWriteText, SecretRejected, withLock } from './core/store.mjs';
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
@@ -304,6 +305,10 @@ export function userPrompt(input) {
   return { root, context: out.join('\n') };
 }
 
+// Real tool-use ids ("toolu_01…") are long random strings the firewall rightly treats as
+// token-like, so only a short hash of the id is kept to recognise a repeated delivery.
+const eventKey = (id) => `v:${crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 12)}`;
+
 export function preTool(input) {
   const root = projectRoot(input.cwd);
   const tool = input.tool_name;
@@ -312,7 +317,7 @@ export function preTool(input) {
   let doc = load(root);
   const sess = loadSession(root, input.session_id);
   // The same tool call delivered twice is judged once (its violation was already counted).
-  if (input.tool_use_id && doc.seenEvents.includes(`v:${input.tool_use_id}`)) return { root };
+  if (input.tool_use_id && doc.seenEvents.includes(eventKey(input.tool_use_id))) return { root };
   let res = evaluate(doc, root, tool, input.tool_input || {}, sess);
   // A rule must stop blocking the moment its condition is met: re-verify before denying.
   if (res.denies.length) {
@@ -347,7 +352,7 @@ export function preTool(input) {
   if (res.warns.length) {
     ctx.push(warnMessage(res.warns));
     const ids = res.warns.map((x) => x.m.id);
-    const evKey = `v:${input.tool_use_id || `${tool}:${episode.paths.join(',')}:${episode.sig}:${Date.now()}`}`;
+    const evKey = eventKey(input.tool_use_id || `${tool}:${episode.paths.join(',')}:${episode.sig}:${Date.now()}`);
     transact(root, (d) => {
       if (d.seenEvents.includes(evKey)) return; // the same tool call is counted once
       d.seenEvents.push(evKey);

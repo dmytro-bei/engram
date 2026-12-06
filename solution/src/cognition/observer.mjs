@@ -12,16 +12,25 @@ const DECISION_CUES = [
   /\b(prefer|instead of|rather than|switch(ed)? (to|from)|replace[sd]? .* with|no longer|not anymore|deprecated)\b/i,
   /\b(remember|note|keep in mind|fyi|heads up)\b.*\b(that|this|we|to)\b/i,
   /\b(convention|policy|decision|we agreed)\b/i,
+  /\b(decided|agreed|chose|settled on)\b/i,
+  /\b(please|just) remember\b|\bremember (this|these|them|both)\b/i,
 ];
 
 // "run the tests again" is not a correction; "you did it again" is.
 const CORRECTION_CUES = /\b(i (told|said|asked) you|(you|it|that) (did|broke|happened|changed) (it |that |this )?again|again\?!|how many times|i already said|stop doing|you keep|that'?s wrong|not like that|undo that|why did you)\b/i;
 
+const ONE_OFF = /\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:any |the )?(?:files?|code|anything)\b(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) run (?:any |the )?(?:commands?|anything|tests?)\b(?! (?:in|under|inside|on|against)\b)|\b(?:for now|this time|right now|just this once)\b/gi;
+
 /** Classify a user prompt. Pure function over the prompt; nothing is stored. */
 export function classifyPrompt(prompt) {
   const p = String(prompt || '');
   if (p.length < 8 || p.startsWith('/')) return { decision: false, correction: false };
-  return { decision: DECISION_CUES.some((re) => re.test(p)), correction: CORRECTION_CUES.test(p) };
+  // Questions ("who decided that?") and instructions about this request only ("don't change any files",
+  // "answer briefly") do not set a lasting rule. Found in a live run, where they caused a pointless Stop nudge.
+  const sentences = p.split(/(?<=[.!?\n])\s+/)
+    .filter((s) => !/\?\s*$/.test(s.trim()))
+    .map((s) => s.replace(ONE_OFF, ' '));
+  return { decision: sentences.some((s) => DECISION_CUES.some((re) => re.test(s))), correction: CORRECTION_CUES.test(p) };
 }
 
 /** Read the user's recent typed messages from Claude Code's own transcript (read-only, never copied). */

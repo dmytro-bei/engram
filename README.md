@@ -181,7 +181,7 @@ cd solution && npm test            # node --test tests/*.test.mjs (unit, hook-le
 node tests/bench.mjs 200           # hook latency with 200 memories
 ```
 
-The scenario tests drive `src/hooks/run.mjs` exactly as Claude Code does (JSON on stdin, JSON on stdout), with a separate session id per "session", in throwaway git repos. They verify hook contracts and state, not model behaviour. See the [test report](solution/docs/test-report.md) for what was and was not verified with a live Claude session.
+The scenario tests drive `src/hooks/run.mjs` exactly as Claude Code does (JSON on stdin, JSON on stdout), with a separate session id per "session", in throwaway git repos. They verify hook contracts and state, not model behaviour. The plugin was also run in real Claude Code sessions (`claude -p`, only this plugin loaded). Those runs verified recording a decision with who/when/why, recalling it in a new session, a reminder and then a block on a repeated violation, and a pasted token kept out of memory. They also found two bugs the tests could not: Claude Code's session-id variable and real tool-use ids tripped the secret firewall. Both are fixed. See the [test report](solution/docs/test-report.md).
 
 ## Known limitations
 

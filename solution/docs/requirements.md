@@ -31,5 +31,5 @@
 | 8 | Failure learning (job 4) | done |
 | 9 | Skills, MCP tools, CLI | done |
 | 10 | Extensions (replay, doctor, history, graph, twin, metrics, decay) | done |
-| 11 | Live Claude Code behavioural run via `try-plugin` | **needs the author's machine** (no `claude` CLI where this was built) |
+| 11 | Live Claude Code behavioural run via `try-plugin` | **done** 2026-12-06: `claude plugin validate` passes; live `claude -p` sessions verified capture, cross-session recall, reminder → block, secret kept out (see test report) |
 | 12 | Optional: embeddings for semantic recall | not planned (zero-dependency goal) |

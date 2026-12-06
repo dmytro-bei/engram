@@ -196,6 +196,14 @@ test('observer: decision cues, provenance check, CLAUDE.md predicates', () => {
   assert.ok(!classifyPrompt('Please run the integration tests again.').correction, 'regression: "again" alone is not a correction');
   assert.ok(!classifyPrompt('Set the standard shipping rate to 5.9, quick fix.').decision, 'regression: "standard" is not a decision cue');
   assert.ok(classifyPrompt('you did it again, I said leave that file').correction);
+  // Live-run regressions: a question and a one-off "don't change files" set no lasting rule.
+  assert.ok(!classifyPrompt("What id format should it produce, and who decided that? Answer briefly, don't change files.").decision);
+  assert.ok(!classifyPrompt("fix the typo in the header, don't touch anything else").decision);
+  assert.ok(classifyPrompt('No code changes now, just remember. Priya and I decided on 2026-11-30 that order ids will be ULIDs.').decision);
+  assert.ok(classifyPrompt("don't change files in src/pricing, they are generated").decision);
+  assert.ok(classifyPrompt("don't touch the migrations folder, ever").decision);
+  assert.ok(!classifyPrompt('Edit src/pricing/table.json and set express to 11.9. Just this once. Do not run any commands.').decision);
+  assert.ok(classifyPrompt('do not run migrations against the prod database').decision);
   assert.ok(verifyFromUser(['we always use pnpm in this repo'], 'we always use pnpm', 'Use pnpm').verified);
   assert.ok(!verifyFromUser(['fix the bug'], 'never edit migrations', 'Never edit migrations').verified);
   assert.deepEqual(predicateFromText('Never edit `db/migrations/` by hand'), { kind: 'protect_path', paths: ['db/migrations/'] });

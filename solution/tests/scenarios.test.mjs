@@ -440,3 +440,42 @@ test('Field test leftovers: doctor lists unchecked written rules (P4), other-lan
   assert.equal(all.find((m) => m.subject === 'tz').type, 'anti_pattern');
   assert.doesNotMatch(engramBytes(dir), /Q1w2E3r4T5y6/);
 });
+
+test('Live-run regression: Claude Code\'s own CLAUDE_CODE_SESSION_ID is not a secret; real secret env values still are', async () => {
+  // Found in the first live `claude -p` run: the session id env var (name contains "session") was held as a
+  // known secret, so every SessionStart / UserPromptSubmit refused to save the session file and output nothing.
+  const dir = tmpProject();
+  const sid = '28c2f29a-9318-4a31-9b1e-5ee15f460561';
+  const secret = ['Zk3', 'qP9', 'vR2', 'mW7', 'xL4'].join('');
+  const env = { CLAUDE_CODE_SESSION_ID: sid, CLAUDE_PROJECT_DIR: dir, ORDERS_API_TOKEN: secret, ENGRAM_DEBUG: '1' };
+  const s = hook(dir, 'SessionStart', { session_id: sid, source: 'startup' }, env);
+  assert.equal(s.stderr, '');
+  assert.match(ctxOf(s), /ENGRAM project memory/);
+  const u = hook(dir, 'UserPromptSubmit', { session_id: sid, prompt: 'from now on we always use pnpm' }, env);
+  assert.equal(u.stderr, '');
+  assert.match(ctxOf(u), /record it with the remember tool/);
+  assert.ok(fs.existsSync(path.join(dir, '.engram', 'sessions', `${sid}.json`)));
+  const leak = hook(dir, 'PostToolUseFailure', { session_id: sid, tool_name: 'Bash', tool_input: { command: `curl -H "x-token: ${secret}" localhost` }, error: 'Exit code 7' }, env);
+  assert.equal(leak.code, 0);
+  assert.doesNotMatch(engramBytes(dir), new RegExp(secret));
+});
+
+test('Live-run regression: real Claude Code tool_use ids (toolu_01…) do not stop a violation from being counted', async () => {
+  // Found in a live run: the raw id was stored in seenEvents, the firewall refused it as token-like,
+  // and the fail-open gateway silently skipped the reminder and the violation count.
+  const dir = tmpProject({ files: { 'src/pricing/table.json': '{}\n' } });
+  const said = 'never edit anything in src/pricing by hand, it is generated';
+  await rememberAsClaude(dir, { type: 'constraint', subject: 'pricing', statement: 'Never edit src/pricing by hand', quote: said, enforce: { kind: 'protect_path', paths: ['src/pricing/**'] } }, [said]);
+  const sid = 'd979eb76-8b16-4f48-820f-de6a87793731';
+  const env = { CLAUDE_CODE_SESSION_ID: sid, ENGRAM_DEBUG: '1' };
+  const id = (n) => `toolu_01${['Hq7Zx', 'Lm3Pv', 'Rt9Wb', 'Ks2Nd'][n]}W8yBc4TnVfJ2kQ`;
+  const edit = (n) => hook(dir, 'PreToolUse', { session_id: sid, tool_name: 'Edit', tool_use_id: id(n), tool_input: { file_path: path.join(dir, 'src/pricing/table.json'), old_string: '{}', new_string: '{"a":1}' } }, env);
+  const first = edit(0);
+  assert.equal(first.stderr, '');
+  assert.match(ctxOf(first), /If it is broken again, ENGRAM will block it/);
+  assert.equal(decisionOf(edit(0)), 'allow', 'the same delivery is counted once');
+  const second = edit(1);
+  assert.equal(second.stderr, '');
+  assert.equal(decisionOf(second), 'deny');
+  assert.doesNotMatch(engramBytes(dir), /toolu_01/);
+});
