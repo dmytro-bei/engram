@@ -1,0 +1,107 @@
+// Observer: notices durable knowledge in what the user says, and checks that a
+// memory claimed to come from the user really is in the user's own words.
+import fs from 'node:fs';
+import { tokenize } from '../core/util.mjs';
+
+const DECISION_CUES = [
+  /\b(always|never|from now on|going forward|in this (project|repo|codebase)|we (use|prefer|don'?t|do not|decided|agreed|always|never)|let'?s (use|go with|stick|keep|not))\b/i,
+  /\b(don'?t|do not|must not|mustn'?t|should not|shouldn'?t|avoid|stop) (use|using|touch|touching|edit|editing|change|changing|modify|modifying|run|running|add|adding|commit|import|call)\b/i,
+  /\b(leave|keep) [\w./*-]+( [\w./*-]+)? (alone|as is|untouched|frozen)\b/i,
+  /\b(until|unless|till) (the |we |it |[\w./-]+ (is|gets) )?(merged?|released?|ships?|done|lands?|redesign|migration|deadline|\d{4}-\d{2}-\d{2})/i,
+  /\b(because|the reason (is|being)|since we|so that we)\b.*\b(use|keep|avoid|prefer|need|must|should)\b/i,
+  /\b(prefer|instead of|rather than|switch(ed)? (to|from)|replace[sd]? .* with|no longer|not anymore|deprecated)\b/i,
+  /\b(remember|note|keep in mind|fyi|heads up)\b.*\b(that|this|we|to)\b/i,
+  /\b(convention|rule|policy|standard|decision)\b/i,
+];
+
+const CORRECTION_CUES = /\b(i (told|said|asked) you|again\b|how many times|i already said|stop doing|you keep|that'?s wrong|not like that|undo that|why did you)\b/i;
+
+/** Classify a user prompt. Pure function over the prompt; nothing is stored. */
+export function classifyPrompt(prompt) {
+  const p = String(prompt || '');
+  if (p.length < 8 || p.startsWith('/')) return { decision: false, correction: false };
+  return { decision: DECISION_CUES.some((re) => re.test(p)), correction: CORRECTION_CUES.test(p) };
+}
+
+/** Read the user's recent typed messages from Claude Code's own transcript (read-only, never copied). */
+export function recentUserTexts(transcriptPath, maxMessages = 12) {
+  if (!transcriptPath) return [];
+  let raw;
+  try {
+    const st = fs.statSync(transcriptPath);
+    const fd = fs.openSync(transcriptPath, 'r');
+    const len = Math.min(st.size, 1_500_000);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    fs.closeSync(fd);
+    raw = buf.toString('utf8');
+  } catch { return []; }
+  const texts = [];
+  for (const line of raw.split('\n').reverse()) {
+    if (texts.length >= maxMessages) break;
+    if (!line.includes('"user"')) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.type !== 'user' || e.isMeta || e.isSidechain) continue;
+    const c = e.message?.content;
+    if (typeof c === 'string') { if (!c.startsWith('<')) texts.push(c); continue; }
+    if (Array.isArray(c)) {
+      // Only text the user typed. tool_result blocks (file contents, command output) are NOT the user.
+      const t = c.filter((b) => b?.type === 'text' && typeof b.text === 'string' && !b.text.startsWith('<')).map((b) => b.text).join('\n');
+      if (t) texts.push(t);
+    }
+  }
+  return texts;
+}
+
+/**
+ * Is `quote` (or failing that, the statement) supported by the user's own words?
+ * Requires the quote to appear nearly verbatim in a user message, OR most of the
+ * statement's content words to appear in one user message.
+ */
+export function verifyFromUser(texts, quote, statement) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const q = norm(quote);
+  for (const t of texts) {
+    const nt = norm(t);
+    if (q.length >= 8 && nt.includes(q)) return { verified: true, quote };
+  }
+  const st = new Set(tokenize(statement));
+  if (st.size >= 2) {
+    for (const t of texts) {
+      const tt = new Set(tokenize(t));
+      let hit = 0; for (const w of st) if (tt.has(w)) hit++;
+      if (hit / st.size >= 0.6) return { verified: true, quote: null };
+    }
+  }
+  return { verified: false };
+}
+
+/** Rule-like lines in CLAUDE.md files (human-written instructions). */
+export function claudeMdRules(text) {
+  const out = [];
+  let inMarker = false;
+  text.split(/\r?\n/).forEach((line, i) => {
+    if (/<!--\s*DO NOT EDIT\s*-->/.test(line)) { inMarker = !inMarker; return; }
+    const m = /^\s*(?:[-*+]|\d+\.)\s+(.{8,300})$/.exec(line) || /^([A-Z].{8,300})$/.exec(line.trim());
+    if (!m) return;
+    const t = m[1].trim();
+    if (/\b(never|don'?t|do not|must not|always|only|avoid|leave .* alone|no )\b/i.test(t)
+      || /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format)\b/i.test(t)) out.push({ line: i + 1, text: t });
+  });
+  return out;
+}
+
+/** Deterministic predicate for obvious written rules: "Never edit `generated/`", "Don't run `npm publish`". */
+export function predicateFromText(t) {
+  const code = [...t.matchAll(/`([^`]{1,120})`/g)].map((m) => m[1]);
+  if (!code.length) return null;
+  if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(edit|modify|change|touch|write|delete|commit to)\b/i.test(t)) {
+    const paths = code.filter((c) => /[/.*]/.test(c) && !/\s/.test(c));
+    if (paths.length) return { kind: 'protect_path', paths };
+  }
+  if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(run|use|call|execute|invoke)\b/i.test(t)) {
+    const cmds = code.filter((c) => /^[a-z][\w.-]*( [\w:./@=-]+){0,3}$/.test(c));
+    if (cmds.length) return { kind: 'forbid_command', commands: cmds };
+  }
+  return null;
+}

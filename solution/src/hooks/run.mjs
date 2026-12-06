@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// Event Gateway: one entry point for every Claude Code hook event.
+// Reads the hook JSON from stdin, dispatches to the engine, prints the hook answer.
+//
+// Failure policy:
+//  - Any internal error fails OPEN (exit 0, no output) so a plugin bug never wedges a session,
+//    EXCEPT when a deny decision was already computed — then the deny is still printed.
+//  - The firewall fails CLOSED: content it refuses is never written (see store.mjs).
+//  - Re-entrancy guard: ENGRAM never spawns Claude, and ignores events for its own MCP tools.
+import { sessionStart, userPrompt, preTool, postTool, failure, stop, recordMetric } from '../engine.mjs';
+
+const MAX_INPUT = 2 * 1024 * 1024;
+
+async function readStdin() {
+  const chunks = []; let size = 0;
+  for await (const c of process.stdin) { size += c.length; if (size > MAX_INPUT) break; chunks.push(c); }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function emit(obj) { if (obj) process.stdout.write(JSON.stringify(obj)); }
+
+async function main() {
+  const t0 = Date.now();
+  let input;
+  try { input = JSON.parse(await readStdin() || '{}'); } catch { return; }
+  const event = process.argv[2] || input.hook_event_name;
+  let r = null;
+  try {
+    switch (event) {
+      case 'SessionStart': {
+        r = sessionStart(input);
+        emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: r.context } });
+        break;
+      }
+      case 'UserPromptSubmit': {
+        r = userPrompt(input);
+        if (r.context) emit({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: r.context } });
+        break;
+      }
+      case 'PreToolUse': {
+        r = preTool(input);
+        if (r.deny) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: r.deny } });
+        else if (r.context) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: r.context } });
+        break;
+      }
+      case 'PostToolUse': {
+        r = postTool(input);
+        if (r.context) emit({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: r.context } });
+        break;
+      }
+      case 'PostToolUseFailure': {
+        r = failure(input);
+        if (r.context) emit({ hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: r.context } });
+        break;
+      }
+      case 'Stop': {
+        r = stop(input);
+        if (r.block) emit({ decision: 'block', reason: r.block });
+        break;
+      }
+      default: return;
+    }
+  } catch (e) {
+    if (process.env.ENGRAM_DEBUG) process.stderr.write(`engram: ${e && e.message}\n`); // message only, never payloads
+    if (r && r.deny) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: r.deny } });
+    return;
+  }
+  if (r && r.root) recordMetric(r.root, event, Date.now() - t0, { injectedChars: (r.context || '').length });
+}
+
+main().then(() => process.exit(0), () => process.exit(0));

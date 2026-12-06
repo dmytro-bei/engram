@@ -1,5 +1,8 @@
 {
-  "name": "never-say-it-twice",
-  "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "name": "engram",
+  "version": "1.0.0",
+  "description": "ENGRAM: self-evolving project memory for Claude Code. Remembers decisions and why, expires rules when their condition is met, applies rules only where they belong, learns from failures, keeps instructions deduplicated, and blocks rules that keep getting broken. Local-only, never stores secrets.",
+  "author": { "name": "bey-dmitry" },
+  "license": "MIT",
+  "keywords": ["memory", "context", "hooks", "policy", "learning"]
 }

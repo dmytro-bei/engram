@@ -1,11 +1,11 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "bey-dmitry" },
   "plugins": [
     {
-      "name": "never-say-it-twice",
+      "name": "engram",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "ENGRAM: self-evolving project memory for Claude Code — remembers, expires, scopes, learns, deduplicates and enforces project knowledge."
     }
   ]
 }

@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// ENGRAM CLI launcher (CommonJS so it runs on any Node >= 18 without a package.json).
+import('../src/cli.mjs').catch((e) => { console.error(`engram: ${e.message}`); process.exit(1); });

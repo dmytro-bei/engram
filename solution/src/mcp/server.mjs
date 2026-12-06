@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+// Plugin-bundled MCP server (stdio, JSON-RPC 2.0, newline-delimited). Zero dependencies.
+// Gives Claude structured tools to record and inspect project memory. It makes no
+// network calls; it only reads and writes <project>/.engram/ through the engine.
+import readline from 'node:readline';
+import * as E from '../engine.mjs';
+import { TYPES, EXPIRY_KINDS, ENFORCE_KINDS } from '../core/schema.mjs';
+
+const str = (d) => ({ type: 'string', description: d });
+const TOOLS = [
+  {
+    name: 'remember',
+    description: 'Record durable project knowledge the user stated (decision, preference, convention, constraint, temporary rule, correction) or a verified lesson. '
+      + 'Call it when the user states something that should outlive this session, even in passing. Deduplicates, supersedes outdated memories, and refuses anything that looks like a secret.',
+    inputSchema: {
+      type: 'object',
+      required: ['type', 'statement'],
+      properties: {
+        type: { type: 'string', enum: TYPES },
+        statement: str('One imperative line, e.g. "Use pnpm, not npm, for all package scripts".'),
+        reason: str('Why — the user\'s reasoning if given.'),
+        subject: str('Short topic key, e.g. "package-manager". Reuse the existing key when the topic is the same so the old memory is replaced.'),
+        by: str('Who decided it, if named (e.g. "Dana, tech lead").'),
+        quote: str('The user\'s exact words this comes from (used to verify provenance; never put secret values here).'),
+        source: { type: 'string', enum: ['user', 'claude'], description: '"user" if the user said it, "claude" if it is your own inference.' },
+        scope: {
+          type: 'object',
+          properties: {
+            paths: { type: 'array', items: { type: 'string' }, description: 'Globs relative to the project root where it applies, e.g. ["web/**"]. Omit for project-wide.' },
+            keywords: { type: 'array', items: { type: 'string' }, description: 'Task words that make it relevant, e.g. ["deploy"].' },
+          },
+        },
+        expires: {
+          type: 'array',
+          description: 'When it stops applying. {kind:"branch_merged",branch,into?} | {kind:"date",at} | {kind:"file_exists"|"file_absent",path} | {kind:"dependency_added"|"dependency_removed",name}',
+          items: { type: 'object', properties: { kind: { type: 'string', enum: EXPIRY_KINDS }, branch: { type: 'string' }, into: { type: 'string' }, at: { type: 'string' }, path: { type: 'string' }, name: { type: 'string' } }, required: ['kind'] },
+        },
+        enforce: {
+          type: 'object',
+          description: 'Checkable rule. protect_path{paths} | forbid_command{commands} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
+          properties: { kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
+          required: ['kind'],
+        },
+        block: { type: 'boolean', description: 'true only if the user explicitly asked for the rule to be blocked/enforced right away.' },
+        evidence: { type: 'array', description: 'For facts: {kind:"file_contains",path,text} | {kind:"file_exists",path} | {kind:"dependency",name}', items: { type: 'object' } },
+        supersedes: { type: 'array', items: { type: 'string' }, description: 'Ids of memories this replaces.' },
+        violation: { type: 'boolean', description: 'true when the user restates a rule because it was broken again.' },
+        confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+      },
+    },
+  },
+  { name: 'recall', description: 'Search project memory. Empty query lists everything active.', inputSchema: { type: 'object', properties: { query: str('What to look for'), path: str('A file or folder to see what applies there'), all: { type: 'boolean' } } } },
+  { name: 'forget', description: 'Permanently delete a memory (and every copy and reference). Only when the user asks.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id') } } },
+  { name: 'retire', description: 'Stop applying a memory but keep it in history.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), reason: str('Why') } } },
+  { name: 'status', description: 'Counts of active/expired/superseded memories, lessons, rules, blocked actions, secret rejections.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'explain', description: 'Explain a memory (provenance, scope, expiry, enforcement, history), the last blocked action (no args), or what applies to a path or command.', inputSchema: { type: 'object', properties: { id: str('Memory id'), path: str('File path'), command: str('Shell command') } } },
+  { name: 'doctor', description: 'Check memory integrity: conflicts, stale evidence, dangling links, invalid rules, CLAUDE.md duplicates/outdated lines, secret rescan.', inputSchema: { type: 'object', properties: { fix: { type: 'boolean' } } } },
+  { name: 'graph', description: 'Mermaid graph of memories, the paths they apply to, what replaced what, and end conditions.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'history', description: 'Timeline of how memories changed (created, confirmed, superseded, expired, violations).', inputSchema: { type: 'object', properties: { subject: str('Subject key or memory id') } } },
+  { name: 'replay', description: 'Replay recorded moments with and without a memory and report whether it changes the outcome. prune=true retires inferred/learned memories that never matter.', inputSchema: { type: 'object', properties: { id: str('Memory id (default: all)'), prune: { type: 'boolean' } } } },
+  { name: 'reconcile', description: 'Re-check every memory against the project now (expiry conditions, evidence, moved files).', inputSchema: { type: 'object', properties: {} } },
+  { name: 'policy', description: 'Change a memory\'s rule: set a predicate, request blocking (block:true, only when the user asks) or reset to advisory (block:false).', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), block: { type: 'boolean' }, kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } } } },
+  { name: 'metrics', description: 'Counters and hook latencies (no content).', inputSchema: { type: 'object', properties: {} } },
+  { name: 'twin', description: 'Rebuild and show the project profile (languages, package manager, test setup) used for staleness checks.', inputSchema: { type: 'object', properties: {} } },
+];
+
+function call(name, args) {
+  const ctx = { cwd: process.env.CLAUDE_PROJECT_DIR || process.cwd() };
+  switch (name) {
+    case 'remember': return E.rememberOp(args, ctx).text;
+    case 'recall': return E.recallOp(args, ctx);
+    case 'forget': return E.forgetOp(args, ctx);
+    case 'retire': return E.retireOp(args, ctx);
+    case 'status': return E.statusOp(ctx);
+    case 'explain': return E.explainOp(args, ctx);
+    case 'doctor': return E.doctorOp(args, ctx);
+    case 'graph': return E.graphOp(ctx);
+    case 'history': return E.historyOp(args, ctx);
+    case 'replay': return E.replayOp(args, ctx);
+    case 'reconcile': return E.reconcileOp(ctx);
+    case 'policy': return E.policyOp(args, ctx);
+    case 'metrics': return E.metricsOp(ctx);
+    case 'twin': return E.twinOp(ctx);
+  }
+  throw new Error(`unknown tool ${name}`);
+}
+
+function reply(id, result, error) {
+  const msg = error ? { jsonrpc: '2.0', id, error } : { jsonrpc: '2.0', id, result };
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg; try { msg = JSON.parse(line); } catch { return reply(null, null, { code: -32700, message: 'parse error' }); }
+  const { id, method, params } = msg;
+  if (id === undefined) return; // notification
+  try {
+    switch (method) {
+      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.0.0' } });
+      case 'ping': return reply(id, {});
+      case 'tools/list': return reply(id, { tools: TOOLS });
+      case 'tools/call': {
+        let text, isError = false;
+        try { text = call(params?.name, params?.arguments || {}); } catch (e) { text = `ENGRAM error: ${e.message}`; isError = true; }
+        return reply(id, { content: [{ type: 'text', text: String(text) }], isError });
+      }
+      default: return reply(id, null, { code: -32601, message: `method not found: ${method}` });
+    }
+  } catch (e) { reply(id, null, { code: -32603, message: e.message }); }
+});
