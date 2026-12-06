@@ -21,6 +21,7 @@ const TOOLS = [
         reason: str('Why — the user\'s reasoning if given.'),
         subject: str('Short topic key, e.g. "package-manager". Reuse the existing key when the topic is the same so the old memory is replaced.'),
         by: str('Who decided it, if named (e.g. "Dana, tech lead").'),
+        decidedOn: str('When it was decided, if the user said so. Resolve relative dates ("last Monday", "yesterday") to YYYY-MM-DD using today\'s date; otherwise short text such as "Q3 planning". Omit if not stated (the recording date is kept anyway).'),
         quote: str('The user\'s exact words this comes from (used to verify provenance; never put secret values here).'),
         source: { type: 'string', enum: ['user', 'claude'], description: '"user" if the user said it, "claude" if it is your own inference.' },
         scope: {

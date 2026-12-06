@@ -84,6 +84,10 @@ test('schema: allowlist, limits and validation', () => {
   assert.throws(() => buildRecord({ type: 'fact', statement: 'no' }), ValidationError);
   const r = buildRecord({ type: 'decision', statement: 'Use Postgres for persistence', evil: 'x', source: { authority: 'explicit' }, scope: { paths: ['../etc/**', 'api/**'] } });
   assert.equal(r.evil, undefined);
+  assert.equal(r.decidedOn, null, 'no date stated -> none invented');
+  assert.deepEqual(buildRecord({ type: 'decision', statement: 'Use Postgres for persistence', decidedOn: '2026-11-30' }).decidedOn, { date: '2026-11-30', text: null });
+  assert.deepEqual(buildRecord({ type: 'decision', statement: 'Use Postgres for persistence', when: 'Q3 planning' }).decidedOn, { date: null, text: 'Q3 planning' });
+  assert.equal(buildRecord({ type: 'decision', statement: 'Use Postgres for persistence', decidedOn: '2026-02-30' }).decidedOn, null, 'impossible dates are dropped');
   assert.equal(r.source.authority, 'claimed', 'a candidate cannot grant itself authority');
   assert.deepEqual(r.scope.paths, ['api/**']);
   r.enforce = { kind: 'protect_path', paths: ['x/**'] }; r.enforcement.level = 'block';

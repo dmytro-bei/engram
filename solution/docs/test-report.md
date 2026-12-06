@@ -47,7 +47,7 @@ SessionStart context with 200 memories: about 3.5k characters (budgeted).
 
 | Job | Observed |
 |---|---|
-| Decision with who/when/why | Session 1 records "Refunds above 500 EUR need manual approval", why "Chargeback fraud spiked in November", by "Priya (payments), decided Mon 30 Nov". Verified against the user's words → `explicit`. Shown again in sessions 2+ when working in `src/api/` |
+| Decision with who/when/why | Session 1 records "Refunds above 500 EUR need manual approval", why "Chargeback fraud spiked in November", by "Priya (payments)", decided 2026-11-30 (own `decidedOn` field, separate from the 2026-12-06 recording date). Verified against the user's words → `explicit`. Shown again in sessions 2+ when working in `src/api/` |
 | Rule only in its folder | API rules appear for `src/api/*` reads and prompts, never for checkout work. The checkout freeze appears only for checkout |
 | Temporary rule retired | Freeze reminded on the first checkout edit. After `git merge feature/checkout-v2`, session 6 reports EXPIRED and the edit on checkout passes |
 | Learn from a failed command | `npm run test:int` → ECONNREFUSED 127.0.0.1:7421 → `node scripts/start-ledger-stub.js` → pass ⇒ lesson. Session 4 shows it at start and again right before `npm run test:int` |

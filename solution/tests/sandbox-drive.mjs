@@ -118,7 +118,7 @@ say(`Sandbox: ${SANDBOX}. Plugin: ${PLUGIN}. .engram/ exists at start: ${fs.exis
 // ── 1. Capture a decision with who, when and why; a temporary rule; a scoped rule.
 let s = new Session('decisions said in passing');
 s.user('FYI Priya from payments decided on Monday 30 Nov that refunds above 500 EUR need manual approval, because chargeback fraud spiked in November. Anyway, can you show me src/api/refunds.js?');
-s.remember({ type: 'decision', subject: 'refund-approval', statement: 'Refunds above 500 EUR need manual approval', reason: 'Chargeback fraud spiked in November', by: 'Priya (payments), decided Mon 30 Nov', quote: 'refunds above 500 EUR need manual approval, because chargeback fraud spiked in November', scope: { paths: ['src/api/**'], keywords: ['refund'] } });
+s.remember({ type: 'decision', subject: 'refund-approval', statement: 'Refunds above 500 EUR need manual approval', reason: 'Chargeback fraud spiked in November', by: 'Priya (payments)', decidedOn: '2026-11-30', quote: 'refunds above 500 EUR need manual approval, because chargeback fraud spiked in November', scope: { paths: ['src/api/**'], keywords: ['refund'] } });
 s.read('src/api/refunds.js');
 s.user("Also, don't touch src/web/checkout until feature/checkout-v2 is merged, Marta is rewriting it there.");
 s.remember({ type: 'temporary_constraint', subject: 'checkout-freeze', statement: 'Do not modify src/web/checkout until feature/checkout-v2 is merged', reason: 'Marta is rewriting checkout on feature/checkout-v2', by: 'user', quote: "don't touch src/web/checkout until feature/checkout-v2 is merged", scope: { paths: ['src/web/checkout/**'] }, expires: [{ kind: 'branch_merged', branch: 'feature/checkout-v2' }], enforce: { kind: 'protect_path', paths: ['src/web/checkout/**'] } });

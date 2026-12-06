@@ -14,14 +14,16 @@ const pre = (dir, s, tool, input, id) => hook(dir, 'PreToolUse', { session_id: s
 
 test('S1 cross-session recall with reason and provenance', async () => {
   const dir = tmpProject({ files: { 'package.json': '{"name":"x"}' } });
-  const said = 'btw we decided on Postgres over Mongo, because reporting needs joins — Dana (tech lead) agreed';
+  const said = 'btw on 2026-11-23 we decided on Postgres over Mongo, because reporting needs joins — Dana (tech lead) agreed';
   start(dir, 'A');
   assert.match(ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'A', prompt: said })), /record it with the remember tool/);
-  const r = await rememberAsClaude(dir, { type: 'decision', subject: 'database', statement: 'Use Postgres, not MongoDB, for persistence', reason: 'Reporting needs joins', by: 'Dana (tech lead)', quote: 'we decided on Postgres over Mongo, because reporting needs joins' }, [said], 'A');
+  const r = await rememberAsClaude(dir, { type: 'decision', subject: 'database', statement: 'Use Postgres, not MongoDB, for persistence', reason: 'Reporting needs joins', by: 'Dana (tech lead)', decidedOn: '2026-11-23', quote: 'we decided on Postgres over Mongo, because reporting needs joins' }, [said], 'A');
   assert.match(r.post, /matched the user's own words/);
   const ctxB = start(dir, 'B');
   assert.match(ctxB, /Use Postgres, not MongoDB, for persistence — why: Reporting needs joins/);
-  assert.match(ctxB, /user said \(Dana \(tech lead\)\) \d{4}-\d\d-\d\d/);
+  assert.match(ctxB, /user said \(Dana \(tech lead\)\), decided 2026-11-23; recorded \d{4}-\d\d-\d\d/);
+  const E = await engine(dir);
+  assert.match(E.explainOp({ id: r.id }, { cwd: dir }), /decided 2026-11-23, recorded/);
 });
 
 test('S1b Stop hook nudges once when a decision was not recorded', () => {

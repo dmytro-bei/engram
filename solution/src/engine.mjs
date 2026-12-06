@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, safeWriteText, SecretRejected, withLock } from './core/store.mjs';
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
-import { isEffective, transition, ValidationError, cleanEnforce, buildRecord } from './core/schema.mjs';
+import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
 import { readJson, nowIso, clip, normalizeStatement, relToRoot } from './core/util.mjs';
 import { remember as libRemember, settleProvenance, forget as libForget, similarity } from './cognition/librarian.mjs';
 import { reconcile, decay, checkExpiry } from './cognition/validator.mjs';
@@ -150,7 +150,7 @@ export function writeMemoryMd(root, doc) {
 }
 
 const INSTRUCTIONS = `How this memory works: ENGRAM records knowledge through the MCP tool "remember" (server "engram").
-- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), quote (the user's exact words), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
+- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
 - If it replaces an earlier memory, pass supersedes:[id] — never leave two contradicting rules. If the user says a rule was broken again, call remember with the same rule and violation:true.
 - Do not record one-off task steps. Never put secret values in memory: name the variable or file, never its value.`;
 
@@ -494,7 +494,7 @@ export function explainOp({ id = null, path: p = null, command = null } = {}, { 
   const m = doc.memories.find((x) => x.id === id);
   if (!m) return id ? `No memory with id ${id}.` : 'Nothing has been blocked yet. Pass an id, a path or a command.';
   const lines = [renderMemory(m), `Type ${m.type}, subject "${m.subject}", state ${m.lifecycle.state} (${m.lifecycle.reason}).`,
-    `Source: ${m.source.role}, authority ${m.source.authority}${m.source.by ? `, by ${m.source.by}` : ''}${m.source.quote ? `, user's words: "${m.source.quote}"` : ''}; created ${m.createdAt}.`];
+    `Source: ${m.source.role}, authority ${m.source.authority}${m.source.by ? `, by ${m.source.by}` : ''}${m.source.quote ? `, user's words: "${m.source.quote}"` : ''}; ${m.decidedOn ? `decided ${decidedOnLabel(m.decidedOn)}, ` : ''}recorded ${m.createdAt}.`];
   if (m.scope.paths.length || m.scope.keywords.length) lines.push(`Scope: ${[...m.scope.paths, ...m.scope.keywords.map((k) => `"${k}"`)].join(', ')} — shown only there.`);
   else lines.push('Scope: project-wide.');
   for (const e of m.expires) { const r = checkExpiry(root, e); lines.push(`Ends ${describeExpiry(e)} — now: ${r.state} (${r.evidence}).`); }

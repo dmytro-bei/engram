@@ -35,6 +35,7 @@ function mergeInto(target, rec, note) {
   target.usage++;
   target.verifiedAt = nowIso();
   if (!target.reason && rec.reason) target.reason = rec.reason;
+  if (!target.decidedOn && rec.decidedOn) target.decidedOn = rec.decidedOn;
   for (const k of ['paths', 'keywords', 'tools']) target.scope[k] = [...new Set([...(target.scope[k] || []), ...(rec.scope[k] || [])])].slice(0, 20);
   if (!target.expires.length && rec.expires.length) target.expires = rec.expires;
   if (!target.enforce && rec.enforce) { target.enforce = rec.enforce; if (target.enforcement.level === 'none') target.enforcement.level = 'advisory'; }

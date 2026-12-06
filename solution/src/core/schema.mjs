@@ -26,6 +26,26 @@ const strList = (v, maxItems, maxLen) => (Array.isArray(v) ? v : typeof v === 's
 
 export class ValidationError extends Error {}
 
+/**
+ * When the decision was made, as the user stated it. A strict YYYY-MM-DD (optionally with a
+ * time) becomes an ISO date; anything else ("Q3 planning", "Mon 30 Nov") is kept as short text.
+ * No fuzzy date parsing: a wrong year is worse than plain text. Distinct from createdAt,
+ * which is when ENGRAM recorded it.
+ */
+export function cleanDecidedOn(v) {
+  const s = str(v, 60, 2);
+  if (!s) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ][\d:.]+Z?)?$/.exec(s);
+  if (m) {
+    const d = new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00Z`);
+    if (!isNaN(d) && d.toISOString().slice(0, 10) === `${m[1]}-${m[2]}-${m[3]}`) return { date: `${m[1]}-${m[2]}-${m[3]}`, text: null };
+    return null;
+  }
+  return { date: null, text: s };
+}
+
+export const decidedOnLabel = (d) => (d ? d.date || d.text : null);
+
 function cleanExpiry(e) {
   if (!e || !EXPIRY_KINDS.includes(e.kind)) return null;
   switch (e.kind) {
@@ -97,6 +117,7 @@ export function buildRecord(c, { authority = 'claimed', role = 'claude', session
     statement,
     reason: str(c.reason, 400) || null,
     source: { role, authority: AUTHORITY.includes(authority) ? authority : 'inferred', by: str(c.by, 60) || (role === 'user' ? 'user' : null), quote: null, sessionId },
+    decidedOn: cleanDecidedOn(c.decidedOn ?? c.when),
     createdAt: at,
     verifiedAt: at,
     lastUsedAt: null,

@@ -1,7 +1,7 @@
 // Navigator: selects the few memories that matter right now and renders them compactly.
 // Pipeline: validity filter -> scope gate (paths / keywords / tools / command trigger)
 // -> lexical relevance -> authority & usage weighting -> token budget.
-import { isEffective } from '../core/schema.mjs';
+import { isEffective, decidedOnLabel } from '../core/schema.mjs';
 import { tokenize, matchesAny, extractPaths, clip, globToRegExp } from '../core/util.mjs';
 import { runsCommand } from '../core/shell.mjs';
 
@@ -82,7 +82,8 @@ export function describeExpiry(e) {
 }
 
 export function renderMemory(m, { why = null } = {}) {
-  const meta = [m.type.replace(/_/g, ' '), `${AUTH_LABEL[m.source.authority] || m.source.authority}${m.source.by && m.source.by !== 'user' ? ` (${m.source.by})` : ''} ${m.createdAt.slice(0, 10)}`];
+  const decided = decidedOnLabel(m.decidedOn);
+  const meta = [m.type.replace(/_/g, ' '), `${AUTH_LABEL[m.source.authority] || m.source.authority}${m.source.by && m.source.by !== 'user' ? ` (${m.source.by})` : ''}${decided ? `, decided ${decided}` : ''}; recorded ${m.createdAt.slice(0, 10)}`];
   if (m.scope.paths.length) meta.push(`in ${m.scope.paths.join(', ')}`);
   if (m.expires.length) meta.push(m.expires.map(describeExpiry).join(' or '));
   if (m.lifecycle.state === 'needs_verification') meta.push(`NEEDS VERIFICATION: ${clip(m.lifecycle.reason, 120)}`);
