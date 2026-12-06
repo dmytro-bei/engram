@@ -25,7 +25,8 @@ const ONE_OFF = /\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:any(?:thing
 
 // The user explicitly allows breaking a rule for this one request.
 const EXCEPTION_RE = /\b(just this once|only this once|this one time|(as )?a one[- ]?(time|off) exception|make an exception|as an exception|i know (it|the rule|that|this)\b[^.!?\n]{0,80}\b(but|anyway|still)|ignore (the|that|this) rule|override (the|that|this) rule|i (accept|take) (the|that) risk|i('| a)m allowing it|you (have|got) my (ok|permission))\b/i;
-export const grantsException = (prompt) => EXCEPTION_RE.test(String(prompt || ''));
+const EXCEPTION_CYR = /(лише|тільки|лиш|тiльки)\s+(цього|цей|один)\s+(разу|раз)|(цього|цей)\s+раз\s+(можна|дозволяю)|один\s+раз\s+(можна|можно|дозволяю|разрешаю)|(только|лишь)\s+(в\s+)?(этот|один)\s+раз|в\s+этот\s+раз\s+(можно|разрешаю)|в\s+виняток|як\s+виняток|в\s+порядке\s+исключения|как\s+исключение|зроби\s+виняток|сделай\s+исключение|я\s+(знаю|в\s+курсі|в\s+курсе)[^.!?\n]{0,80}(але|но|все\s+одно|всё\s+равно|все\s+равно)/i;
+export const grantsException = (prompt) => EXCEPTION_RE.test(String(prompt || '')) || EXCEPTION_CYR.test(String(prompt || ''));
 
 /** Classify a user prompt. Pure function over the prompt; nothing is stored. */
 export function classifyPrompt(prompt) {

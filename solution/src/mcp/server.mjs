@@ -38,7 +38,7 @@ const TOOLS = [
         },
         enforce: {
           type: 'object',
-          description: 'Checkable rule. protect_path{paths, mode?: "write" (default) | "read" (never read/open: Read, Grep, cat, sqlite3, cp from...) | "any"} | forbid_command{commands} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
+          description: 'Checkable rule. protect_path{paths, mode?: "write" (default) | "read" (never read/open: Read, Grep, cat, sqlite3, cp from...) | "any"} | forbid_command{commands: each matches the leading words of every command in a shell line (after `&&`, `;`, `|`, `sudo`, `env X=1`; `python -m pip` counts as `pip`), not a substring: "pip install" blocks `pip install x` and `python -m pip install x` but not `uv pip install x`; "*" matches one word} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
           properties: { kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'] }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
           required: ['kind'],
         },

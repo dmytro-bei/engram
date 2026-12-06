@@ -561,3 +561,47 @@ test('Live re-test 2: weak prompt hits do not hide a memory; other-language prom
   assert.match(ask('додай лог, коли пошук нічого не знаходить'), /product search returns no results/, 'glossary: лог/пошук');
   assert.match(ask('привіт, як справи сьогодні у вас усіх?'), /not in English[\s\S]*recall tool with a few English keywords/);
 });
+
+test('Live re-test 3: an opposite rule replaces a written record instead of merging into it', async () => {
+  const dir = tmpProject({ files: { 'CLAUDE.md': '# Dev\n\n- Install dependencies with `pip install -r requirements-dev.txt`.\n' } });
+  start(dir, 'O1');
+  const E = await engine(dir);
+  const old = E.load(dir).memories.find((m) => m.source.role === 'claude_md' && /pip install/.test(m.statement));
+  assert.ok(old);
+  const said = 'install dependencies with uv from now on, not plain pip';
+  const r = await rememberAsClaude(dir, { type: 'convention', subject: 'deps-install', statement: 'Install dependencies with `uv pip install -r requirements-dev.txt`, not plain pip', quote: said, enforce: { kind: 'forbid_command', commands: ['pip install'] } }, [said], 'O1');
+  assert.doesNotMatch(r.text, /^merged:/m);
+  const doc = E.load(dir);
+  const was = doc.memories.find((m) => m.id === old.id);
+  assert.equal(was.lifecycle.state, 'superseded');
+  assert.equal(was.enforce, null, 'the old record did not get the new predicate');
+  const now = doc.memories.find((m) => m.id === r.id);
+  assert.match(now.statement, /uv pip install .*not plain pip/);
+  assert.deepEqual(now.enforce.commands, ['pip install']);
+  assert.match(start(dir, 'O2'), /CLAUDE\.md:3 still says "Install dependencies/);
+  // A same-meaning restatement still merges, and does not pick up a predicate it did not have.
+  const lib = await import('../src/cognition/librarian.mjs');
+  assert.equal(lib.opposes('Use pnpm for installs', 'Use pnpm for all installs'), false);
+  assert.equal(lib.opposes('Install with `pip install -r req.txt`', 'Install with uv, not plain pip'), true);
+  assert.equal(lib.opposes('Never edit generated files', 'Do not edit generated files'), false);
+  assert.equal(lib.replacedWord('use uv instead of the pip tool'), 'pip');
+});
+
+test('Live re-test 3: Ukrainian/Russian "just this once" exceptions; forbid_command matching is described', async () => {
+  const dir = tmpProject({ files: { 'app/scanner/consent.py': 'x = 1\n' } });
+  const said = 'the scanner is frozen, never edit app/scanner';
+  const r = await rememberAsClaude(dir, { type: 'temporary_constraint', subject: 'scanner-freeze', statement: 'Do not edit app/scanner', quote: said, enforce: { kind: 'protect_path', paths: ['app/scanner/**'] } }, [said]);
+  const E = await engine(dir);
+  const f = path.join(dir, 'app/scanner/consent.py');
+  const viol = () => E.load(dir).memories.find((x) => x.id === r.id).enforcement.violations;
+  for (const p of ['але лише цього разу додай рядок у app/scanner/consent.py', 'только в этот раз поправь app/scanner/consent.py', 'тільки цього разу, app/scanner/consent.py: виправ опечатку']) {
+    hook(dir, 'UserPromptSubmit', { session_id: 'U1', prompt: p });
+    assert.equal(decisionOf(pre(dir, 'U1', 'Edit', { file_path: f, new_string: 'x = 2' })), 'allow', p);
+  }
+  assert.equal(viol(), 0);
+  hook(dir, 'UserPromptSubmit', { session_id: 'U1', prompt: 'додай рядок у app/scanner/consent.py' });
+  pre(dir, 'U1', 'Edit', { file_path: f, new_string: 'x = 3' });
+  assert.equal(viol(), 1, 'no exception: counted');
+  const server = fs.readFileSync(new URL('../src/mcp/server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /leading words[\s\S]{0,200}not a substring[\s\S]{0,120}not `uv pip install x`/);
+});

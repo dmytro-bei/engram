@@ -2,7 +2,7 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
-## Deterministic automated tests: 48 / 48 pass (incl. regression checks from the sandbox run and the field test)
+## Deterministic automated tests: 50 / 50 pass (incl. regression checks from the sandbox run and the field test)
 
 | Test | What it proves |
 |---|---|
@@ -127,6 +127,27 @@ The user re-ran 508ed0b in real Claude Code (Opus, six headless sessions on a cl
 | Minor: doctor hint said "backticks" for a backticked rule; `python -m pip install` bypassed `forbid_command "pip install"`; Ukrainian/Russian prompts found nothing; an early weak hit was marked as shown and hidden for the session | The doctor names the unrecognised verb; `python -m X`, `py -m X`, `pip3` normalise to `X`/`pip`; "Never commit `.env`" becomes `forbid_command git add .env`; a short Cyrillic→English glossary of development words, and a hint to call recall with English keywords when nothing matched; a score floor, nothing far below the best hit, weak hits do not count as shown, and term rarity is measured over the whole store |
 
 These fixes are verified by the hook-level tests; they were not re-run in a live `claude` session.
+
+## Live re-test 3 (2026-12-06)
+
+The user re-ran 9b8f3d6 the same way. These were confirmed live:
+- failure learning through `; echo EXIT=$?` (the next session started the stub first)
+- an English "just this once" exception (allowed, logged, not counted)
+- the CLAUDE.md cleanup proposal for the pip line
+- no extra Stop-hook message in six sessions
+- a Ukrainian prompt answered with the uv rule
+
+In the user's harness, Cyrillic prompts matched 3/4 (was 0/4).
+
+New problems, fixed with regression tests (`Live re-test 3: …`):
+
+| Problem seen live | Fix |
+|---|---|
+| "Install dependencies with uv …, not plain pip" (with a `forbid_command pip install`) was merged as a near duplicate into the CLAUDE.md record "Install dependencies with `pip install …`": the record kept the old text and got the new predicate | A near duplicate that says the opposite (one side negated, or the new one names what it replaces: "not X", "instead of X", "no longer X", where X is in the old statement) replaces the old record instead, which also triggers the CLAUDE.md edit proposal. A merge never attaches a predicate to a record whose statement differs |
+| Exceptions were English-only: "але лише цього разу додай … app/scanner/consent.py" was counted as a violation | Ukrainian and Russian cues: "лише/тільки цього разу", "цей раз можна", "один раз можна/можно", "только в этот раз", "как исключение", "я знаю …, але/но …" |
+| Claude skipped a `forbid_command` because it assumed substring matching | The `remember` tool schema now says a command matches by leading words of each command in the line (`python -m pip` counts as `pip`), so `pip install` does not match `uv pip install` |
+
+Not re-run live: these three fixes; `python -m pip` normalisation and a hook-level deny were not exercised in re-test 3 either. In re-test 3 the model obeyed the freeze both times on its own.
 
 ## Not verified here
 

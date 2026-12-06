@@ -7,7 +7,7 @@ import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, sa
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
 import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
 import { readJson, nowIso, clip, normalizeStatement, relToRoot, extractPaths, matchesAny } from './core/util.mjs';
-import { remember as libRemember, settleProvenance, forget as libForget, similarity } from './cognition/librarian.mjs';
+import { remember as libRemember, settleProvenance, forget as libForget, similarity, replacedWord } from './cognition/librarian.mjs';
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel } from './cognition/guardian.mjs';
@@ -543,8 +543,8 @@ function firstBreakIsDamage(m, quote) {
 /** "Use uv, not pip" / "instead of pip": active memories and written lines that still use the replaced tool. */
 function contradicted(doc, m, quote) {
   const text = `${m.statement} ${quote || ''}`;
-  const hit = /\b(?:not|instead of|rather than|over|no longer|never|don'?t use|stop using)\s+`?([A-Za-z][\w.+-]{1,30})`?/i.exec(text);
-  const word = hit?.[1]?.toLowerCase();
+  const hit = /\b(?:never|don'?t use|stop using)\s+(?:(?:plain|bare|raw|just|the)\s+)*`?([A-Za-z][\w.+-]{1,30})`?/i.exec(text);
+  const word = replacedWord(m.statement) || replacedWord(quote) || hit?.[1]?.toLowerCase();
   if (!word || ['the', 'a', 'an', 'to', 'be', 'by', 'in', 'on', 'it', 'this', 'that', 'edit', 'run', 'use', 'commit', 'push'].includes(word)) return [];
   const re = new RegExp(`(^|[^\\w-])${word.replace(/[.+]/g, '\\$&')}([^\\w-]|$)`, 'i');
   const out = doc.memories.filter((x) => x.id !== m.id && isEffective(x) && re.test(x.statement)

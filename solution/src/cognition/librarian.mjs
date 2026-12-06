@@ -23,6 +23,21 @@ export function similarity(a, b) {
   return { uni, bi, dup: uni >= 0.6 && bi >= 0.3 && !substitution };
 }
 
+// "Install with uv, not plain pip" next to "Install with `pip install ...`": nearly the same words,
+// opposite meaning. Found in a live run, where it was merged and kept the old text.
+const NEGATION = /\b(never|not|don'?t|do not|no longer|must not|avoid|stop)\b/i;
+// "not" only as in "uv, not pip" / "and not pip": "do not edit" names no replaced thing.
+const REPLACED = /(?:(?<=[,;(—-]\s{0,3})not|(?<=\b(?:and|but)\s+)not|\binstead of|rather than|over|no longer|replac(?:e|es|ing)|switch(?:ed)? from)\s+(?:(?:plain|bare|raw|just|the|a|an|using|use)\s+)*`?([A-Za-z][\w.+-]{1,30})/i;
+/** The words of the replaced thing, or null: "uv, not plain pip" -> "pip". */
+export const replacedWord = (s) => REPLACED.exec(String(s || ''))?.[1]?.toLowerCase() || null;
+export function opposes(oldS, newS) {
+  if (NEGATION.test(oldS) !== NEGATION.test(newS)) return true;
+  const w = replacedWord(newS);
+  if (!w) return false;
+  const old = new Set(tokenize(oldS));
+  return tokenize(w).some((t) => old.has(t));
+}
+
 function scopesOverlap(a, b) {
   const pa = a.paths || [], pb = b.paths || [];
   if (!pa.length && !pb.length) return true;
@@ -31,7 +46,7 @@ function scopesOverlap(a, b) {
   return pa.some((x) => pb.some((y) => { const bx = base(x), by = base(y); return bx === by || bx.startsWith(by + '/') || by.startsWith(bx + '/') || x === y; }));
 }
 
-function mergeInto(target, rec, note) {
+function mergeInto(target, rec, note, exact = true) {
   target.usage++;
   target.verifiedAt = nowIso();
   if (!target.reason && rec.reason) target.reason = rec.reason;
@@ -39,7 +54,7 @@ function mergeInto(target, rec, note) {
   for (const k of ['paths', 'keywords', 'tools']) target.scope[k] = [...new Set([...(target.scope[k] || []), ...(rec.scope[k] || [])])].slice(0, 20);
   if (rec.aliases?.length) target.aliases = [...new Set([...(target.aliases || []), ...rec.aliases])].slice(0, 12);
   if (!target.expires.length && rec.expires.length) target.expires = rec.expires;
-  if (!target.enforce && rec.enforce) { target.enforce = rec.enforce; if (target.enforcement.level === 'none') target.enforcement.level = 'advisory'; }
+  if (exact && !target.enforce && rec.enforce) { target.enforce = rec.enforce; if (target.enforcement.level === 'none') target.enforcement.level = 'advisory'; }
   if (rec.enforcement.requested) target.enforcement.requested = rec.enforcement.requested;
   if (rec.confidence === 'high') target.confidence = 'high';
   target.rev++;
@@ -80,11 +95,14 @@ export function remember(doc, candidate, opts = {}) {
   const norm = normalizeStatement(rec.statement);
   const live = doc.memories.filter(isEffective);
 
-  // 1. Exact or near duplicate -> merge.
+  // 1. Exact or near duplicate -> merge. A near duplicate that says the opposite replaces it instead.
+  const opposed = new Set();
   for (const m of live) {
     const exact = normalizeStatement(m.statement) === norm;
-    if (exact || (FAMILY[m.type] === FAMILY[rec.type] && similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope))) {
-      mergeInto(m, rec, exact ? 'restated' : 'near-duplicate merged');
+    const near = !exact && similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope);
+    if (near && opposes(m.statement, rec.statement)) { opposed.add(m.id); continue; }
+    if (exact || (near && FAMILY[m.type] === FAMILY[rec.type])) {
+      mergeInto(m, rec, exact ? 'restated' : 'near-duplicate merged', exact);
       if (AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority]) m.source = rec.source;
       if (candidate.violation) countViolation(m, 'user restated the rule after it was broken');
       doc.counters.merged++;
@@ -97,7 +115,7 @@ export function remember(doc, candidate, opts = {}) {
   const explicitIds = new Set((Array.isArray(candidate.supersedes) ? candidate.supersedes : candidate.supersedes ? [candidate.supersedes] : []).map(String));
   const superseded = [];
   for (const m of live) {
-    const auto = m.subject === rec.subject && FAMILY[m.type] === FAMILY[rec.type] && scopesOverlap(m.scope, rec.scope) && m.type !== 'lesson';
+    const auto = (m.subject === rec.subject && FAMILY[m.type] === FAMILY[rec.type] && scopesOverlap(m.scope, rec.scope) && m.type !== 'lesson') || opposed.has(m.id);
     if (!explicitIds.has(m.id) && !auto) continue;
     // Unverified, low-authority knowledge never silently replaces a stronger record.
     if (AUTHORITY_RANK[rec.source.authority] < AUTHORITY_RANK[m.source.authority] && rec.source.role !== 'user') continue;
