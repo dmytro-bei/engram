@@ -183,8 +183,12 @@ export function readTargets(cmd) {
  */
 export function exitProbe(cmd, stdout) {
   const s = String(cmd || '').trimEnd();
-  const m = /^([\s\S]*?)\s*(?:;|\n)\s*(?:echo|printf)\s+(?:-[a-z]+\s+)?(["']?)([^;\n]*?)\$\?([^;\n]*)$/.exec(s);
+  // The probe may be followed by commands that only look around (`; cd .. && git status --short`):
+  // they cannot change the code the probe already printed. Anything else after it makes it unreliable.
+  const m = /^([\s\S]*?)\s*(?:;|\n)\s*(?:echo|printf)\s+(?:-[a-z]+\s+)?(["']?)([^;\n]*?)\$\?([^;\n]*)$/.exec(s)
+    || /^([\s\S]*?)\s*(?:;|\n)\s*(?:echo|printf)\s+(?:-[a-z]+\s+)?(["']?)([^;\n&|]*?)\$\?([^;\n&|]*?)\s*(?:;|\n|&&)\s*([\s\S]+)$/.exec(s);
   if (!m || !m[1].trim()) return null;
+  if (m[5] && !isReadOnly(m[5])) return null;
   const prefix = m[3].replace(/^["']|["']$/g, '').replace(/\\n/g, '');
   const out = String(stdout || '');
   let code = null;
@@ -232,7 +236,9 @@ function pushMatches(seg, pw) {
 }
 
 const READ_ONLY = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'grep', 'rg', 'find', 'fd', 'echo', 'printf', 'pwd', 'cd', 'which', 'type', 'wc',
-  'sort', 'uniq', 'diff', 'stat', 'file', 'tree', 'env', 'printenv', 'date', 'whoami', 'true', 'false', 'test', '[', 'sleep', 'jq', 'awk', 'cut', 'tr', 'clear', 'history', 'man']);
+  'sort', 'uniq', 'diff', 'stat', 'file', 'tree', 'env', 'printenv', 'date', 'whoami', 'true', 'false', 'test', '[', 'sleep', 'jq', 'awk', 'cut', 'tr', 'clear', 'history', 'man',
+  // `sed -i` / `--in-place` is caught by writeTargets() before this list is consulted.
+  'sed']);
 const READ_ONLY_GIT = new Set(['status', 'log', 'diff', 'show', 'branch', 'remote', 'rev-parse', 'blame', 'ls-files', 'describe', 'fetch']);
 
 export function isReadOnly(cmd) {

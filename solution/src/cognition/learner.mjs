@@ -17,10 +17,13 @@ const RULES = [
   ['permission', /(EACCES|permission denied|operation not permitted)/i],
   ['migration', /(pending migration|migrations? (have|has) not|relation .* does not exist|no such table)/i],
   ['build_error', /(error TS\d+|SyntaxError|compilation failed|build failed|cannot compile)/i],
+  // Before test_failure: "smoke: FAIL - cannot open data/fixtures.json (no such file)" is a missing
+  // prerequisite (fixtures, a generated file), not a failing test.
+  ['file_missing', /(No such file or directory|\bENOENT\b|no such file|(cannot|could not|can't|unable to) (open|find|read|load|stat) ['"]?[\w./-]+\.\w+|file not found)/i],
   ['test_failure', /(\d+ (failed|failing)|tests? failed|FAIL\b|AssertionError|assert)/i],
 ];
 
-const LEARNABLE = new Set(['connection_refused', 'port_in_use', 'command_not_found', 'module_missing', 'env_missing', 'version_mismatch', 'permission', 'migration']);
+const LEARNABLE = new Set(['connection_refused', 'port_in_use', 'command_not_found', 'module_missing', 'env_missing', 'version_mismatch', 'permission', 'migration', 'file_missing']);
 const CONFIG_FILE = /(^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|Makefile|docker-compose[^/]*\.ya?ml|compose\.ya?ml|\.env\.example|\.nvmrc|\.tool-versions|tsconfig[^/]*\.json|jest\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|setup\.cfg|tox\.ini|Dockerfile)$/;
 
 export function classifyFailure(errorText) {
@@ -46,6 +49,9 @@ function detailFor(cat, t) {
     case 'port_in_use': m = /(?:port|:)\s*(\d{2,5})/i.exec(t); return m ? safeDetail(`port ${m[1]}`) : null;
     case 'command_not_found': m = /([\w.-]+): (?:command )?not found/.exec(t) || /spawn (\S+) ENOENT/.exec(t) || /'([\w.-]+)' is not recognized/.exec(t); return m ? safeDetail(m[1]) : null;
     case 'module_missing': m = /(?:Cannot find (?:module|package)|No module named) ['"]?([@\w./-]+)/.exec(t); return m ? safeDetail(m[1]) : null;
+    case 'file_missing': m = /([\w./-]+\.\w+)['"]?\s*[(:]?\s*(?:no such file|not found|does not exist)/i.exec(t) || /(?:open|find|read|load|stat) ['"]?([\w./-]+\.\w+)/i.exec(t) || /\bENOENT\b[^'"\n]*['"]([\w./-]+)['"]/.exec(t);
+      // An absolute path can name a home folder: keep only its last two parts.
+      return m ? safeDetail(m[1].startsWith('/') ? m[1].split('/').filter(Boolean).slice(-2).join('/') : m[1]) : null;
     case 'env_missing': m = /\b([A-Z][A-Z0-9_]{2,40})\b(?= (?:is not set|is not defined|environment variable|env var|must be set))/.exec(t) || /(?:environment variable|env var)\s+['"]?([A-Z][A-Z0-9_]{2,40})/.exec(t); return m ? safeDetail(m[1]) : null;
     default: return null;
   }
@@ -102,7 +108,10 @@ export function resolveEpisode(session, command) {
   const configFiles = fixFiles.filter((p) => CONFIG_FILE.test(p));
   if (!fixCmds.length && !configFiles.length) return null; // no evidence of what fixed it
   const steps = [...fixCmds.map((c) => `\`${c}\``), ...configFiles.map((p) => `a change to ${p}`)];
-  const statement = `\`${sig}\` failed here (${describe(ep)}) and later succeeded after ${steps.join(' then ')}. If the failure recurs, check whether those steps apply.`;
+  // Advice for *before* the next run: shown right before the command, so Claude can check the
+  // prerequisite first instead of repeating the failure. "Check whether" because a step that ran in
+  // between may be unrelated.
+  const statement = `\`${sig}\` failed here (${describe(ep)}) and later succeeded after ${steps.join(' then ')}. Before running it again, check whether ${steps.length > 1 ? 'those steps are' : 'that step is'} needed first.`;
   if (scanString(statement)) return null;
   return {
     type: 'lesson', subject: `cmd ${sig}`, statement, reason: `Observed a failed run and a successful retry after a plausible corrective action: ${describe(ep)}.`,

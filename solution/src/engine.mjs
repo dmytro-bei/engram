@@ -10,10 +10,10 @@ import { readJson, nowIso, clip, normalizeStatement, relToRoot, extractPaths, ma
 import { remember as libRemember, settleProvenance, forget as libForget, similarity, replacedWord } from './cognition/librarian.mjs';
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
-import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel } from './cognition/guardian.mjs';
+import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel, canBlock } from './cognition/guardian.mjs';
 import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
-import { signature, runsCommand, exitProbe } from './core/shell.mjs';
+import { signature, runsCommand, exitProbe, isReadOnly } from './core/shell.mjs';
 import { buildTwin, twinLine } from './core/twin.mjs';
 
 export const REMEMBER_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__remember$/;
@@ -492,8 +492,12 @@ export function preTool(input) {
   // Context for this exact moment: rules scoped to the target file, lessons for this command.
   // A lesson for this exact command is repeated right before it runs, even if it was shown at session start.
   const triggered = new Set(doc.memories.filter((m) => m.trigger && a.command && runsCommand(a.command, m.trigger.command)).map((m) => m.id));
+  // A read-only command cannot break a rule that only protects writes: `ls -la config` gets no
+  // reminder about "never edit config/prices.json".
+  const writeOnly = a.kind === 'bash' && a.command && isReadOnly(a.command)
+    ? doc.memories.filter((m) => m.enforce?.kind === 'protect_path' && !m.enforce.mode).map((m) => m.id) : [];
   const hits = rank(doc, buildQuery({ paths: a.paths, tool, command: a.command }), {
-    exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id)]), limit: 4, minScore: 3,
+    exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id), ...writeOnly]), limit: 4, minScore: 3,
   });
   if (hits.length) {
     ctx.push(`ENGRAM — applies to this ${a.kind === 'bash' ? 'command' : 'file'}:`);
@@ -972,7 +976,8 @@ export function policyOp({ id, block = null, kind = null, paths = null, mode = n
       if (!e) { msg = 'Invalid rule predicate.'; return; }
       m.enforce = e; if (m.enforcement.level === 'none') m.enforcement.level = 'advisory';
     }
-    if (block === true) m.enforcement.requested = 'block';
+    // Keep the stored level in step with what the guardian will do, so status and memory.json agree.
+    if (block === true) { m.enforcement.requested = 'block'; if (canBlock(m)) m.enforcement.level = 'block'; }
     if (block === false) { m.enforcement.requested = null; m.enforcement.violations = 0; m.enforcement.level = m.enforce ? 'advisory' : 'none'; }
     m.rev++; m.history.push({ rev: m.rev, at: nowIso(), change: 'policy', note: `${kind || ''} ${block === true ? 'block' : block === false ? 'reset to advisory' : ''}`.trim() });
     msg = `[${m.id}] rule: ${JSON.stringify(m.enforce)} · level now ${effectiveLevel(m, d.config)}${['explicit', 'written'].includes(m.source.authority) ? '' : ' (advisory only: not confirmed as the user\'s words)'}`;

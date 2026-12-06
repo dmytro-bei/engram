@@ -760,3 +760,64 @@ test('Live re-test 3: forbid_command matching is described in the remember tool'
   const server = fs.readFileSync(new URL('../src/mcp/server.mjs', import.meta.url), 'utf8');
   assert.match(server, /leading words[\s\S]{0,200}not a substring[\s\S]{0,120}not `uv pip install x`/);
 });
+
+test('Linux QA rough edges: missing-file lessons, advice before the run, quiet read-only commands, stored block level', async () => {
+  // 1. "FAIL - cannot open <file> (no such file)" is a missing prerequisite, not a test failure:
+  //    it becomes a lesson when a command fixed it, and the cd prefix does not get in the way.
+  const dir = tmpProject({ files: { 'scripts/smoke.sh': 'test -f ../data/fixtures.json\n', 'scripts/seed-data.sh': 'echo seeded\n', 'config/prices.json': '{}\n' } });
+  const E = await engine(dir);
+  hook(dir, 'PostToolUseFailure', { session_id: 'Q1', tool_name: 'Bash', tool_input: { command: 'cd scripts && ./smoke.sh' }, error: 'Exit code 1\nsmoke: FAIL - cannot open data/fixtures.json (no such file)' });
+  const sess = JSON.parse(fs.readFileSync(path.join(dir, '.engram/sessions/Q1.json'), 'utf8'));
+  assert.equal(sess.failures[0]?.category, 'file_missing');
+  assert.equal(sess.failures[0]?.detail, 'data/fixtures.json');
+  const r = hook(dir, 'PostToolUse', { session_id: 'Q1', tool_name: 'Bash', tool_input: { command: 'cd scripts && ./seed-data.sh && ./smoke.sh' }, tool_response: { stdout: 'seeded\nok', stderr: '' } });
+  assert.match(ctxOf(r), /learned from this failure/);
+  const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
+  assert.match(lesson.statement, /failed here \(file missing: data\/fixtures\.json\) and later succeeded after `\.\/seed-data\.sh`/);
+  // 2. The advice is for before the next run, so Claude can check the prerequisite first.
+  assert.match(lesson.statement, /Before running it again, check whether that step is needed first\./);
+  // Live: the retry was `... && ./smoke.sh; echo EXIT=$?; cd .. && git status --short`. Read-only
+  // commands after the probe keep its exit code; a write after it does not; two probes still work.
+  const { exitProbe, isReadOnly } = await import('../src/core/shell.mjs');
+  // Live: `cat scripts/seed-data.sh && sed -n 180,230p .engram/memory.json` was listed as a fix.
+  assert.equal(isReadOnly('cat scripts/seed-data.sh && sed -n 180,230p .engram/memory.json'), true);
+  assert.equal(isReadOnly("sed -i 's/a/b/' config/prices.json"), false);
+  assert.equal(isReadOnly("sed --in-place 's/a/b/' x.txt"), false);
+  assert.deepEqual(exitProbe('cd s && ./seed.sh && ./smoke.sh; echo EXIT=$?; cd .. && git status --short', 'ok\nEXIT=0\n'), { command: 'cd s && ./seed.sh && ./smoke.sh', code: 0 });
+  assert.equal(exitProbe('./smoke.sh; echo EXIT=$?; rm -rf data', 'EXIT=0\n'), null);
+  assert.equal(exitProbe('a; echo "x=$?"; b; echo "y=$?"', 'x=0\ny=3\n').code, 3);
+  const dir3 = tmpProject({ files: { 'scripts/smoke.sh': 'x\n', 'scripts/seed-data.sh': 'x\n' } });
+  const E3 = await engine(dir3);
+  const post3 = (command, stdout) => hook(dir3, 'PostToolUse', { session_id: 'Q6', tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '' } });
+  post3('cd scripts && cat smoke.sh && ./smoke.sh; echo EXIT=$?', 'smoke: FAIL - cannot open data/fixtures.json (no such file)\nEXIT=1\n');
+  assert.match(ctxOf(post3('cd scripts && ./seed-data.sh && ./smoke.sh; echo EXIT=$?; cd .. && git status --short', 'seeded\nsmoke: OK\nEXIT=0\n')), /learned from this failure/);
+  assert.match(E3.load(dir3).memories.find((m) => m.type === 'lesson').statement, /`\.\/seed-data\.sh`/);
+  await engine(dir);
+  // An absolute path in the error keeps only its last two parts (no home folder in memory).
+  const dir2 = tmpProject();
+  await engine(dir2);
+  hook(dir2, 'PostToolUseFailure', { session_id: 'Q2', tool_name: 'Bash', tool_input: { command: 'node run.js' }, error: "Error: ENOENT: no such file or directory, open '/home/someone/work/app/data/seed.json'" });
+  const s2 = JSON.parse(fs.readFileSync(path.join(dir2, '.engram/sessions/Q2.json'), 'utf8'));
+  assert.equal(s2.failures[0]?.category, 'file_missing');
+  assert.equal(s2.failures[0]?.detail, 'data/seed.json');
+  // A real failing test is still a test failure.
+  hook(dir2, 'PostToolUseFailure', { session_id: 'Q2', tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'Exit code 1\n# tests 3\n# fail 1\n1 failed' });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir2, '.engram/sessions/Q2.json'), 'utf8')).failures.find((f) => f.sig === 'npm test')?.category, 'test_failure');
+
+  // 3. A read-only command gets no reminder about a rule that only protects writes; a write does.
+  await engine(dir);
+  const said = 'config/prices.json is generated, never edit it by hand. Block any edit to it.';
+  const rr = await rememberAsClaude(dir, { type: 'constraint', subject: 'prices', statement: 'Never edit config/prices.json by hand', quote: said, enforce: { kind: 'protect_path', paths: ['config/prices.json'] } }, [said]);
+  const pre = (s, command) => hook(dir, 'PreToolUse', { session_id: s, tool_name: 'Bash', tool_input: { command } });
+  assert.doesNotMatch(ctxOf(pre('Q3', 'ls -la config')), /prices/);
+  assert.doesNotMatch(ctxOf(pre('Q3', 'cat config/prices.json')), /prices\.json by hand/);
+  assert.match(ctxOf(pre('Q4', 'cp /tmp/p.json config/prices.json')) + decisionOf(pre('Q4', 'cp /tmp/p.json config/prices.json')), /prices|deny/);
+
+  // 4. Asking for a block stores level "block" right away, matching what the guardian does.
+  E.policyOp({ id: rr.id, block: true }, { cwd: dir });
+  const m = E.load(dir).memories.find((x) => x.id === rr.id);
+  assert.equal(m.enforcement.requested, 'block');
+  assert.equal(m.enforcement.level, 'block');
+  assert.equal(decisionOf(hook(dir, 'PreToolUse', { session_id: 'Q5', tool_name: 'Edit', tool_input: { file_path: path.join(dir, 'config/prices.json'), old_string: '{}', new_string: '{"a":1}' } })), 'deny');
+  assert.equal(fs.readFileSync(path.join(dir, 'config/prices.json'), 'utf8'), '{}\n');
+});

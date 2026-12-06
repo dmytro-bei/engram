@@ -163,6 +163,19 @@ A QA pass on ecdc780 plus the working tree (Windows and Linux in Docker; `./chec
 
 The Linux run of this round is in the work log for this change.
 
+## Linux live QA rough edges (2026-12-06)
+
+A live pass on ed10c6e in WSL Ubuntu 26.04 (real Claude Code through `./try-plugin`, a fresh clone, install from public GitHub) passed every behaviour and found four rough edges. Each now has a test (`Linux QA rough edges` in `tests/scenarios.test.mjs`):
+
+| Problem | Fix |
+|---|---|
+| `cd scripts && ./smoke.sh` failing with "FAIL - cannot open data/fixtures.json (no such file)" was classed as a test failure, so no lesson was recorded after `./seed-data.sh` fixed it | New learnable category `file_missing` (no such file, ENOENT, cannot open/find/read a file), checked before `test_failure`. The detail keeps only the last two parts of an absolute path. A real failing test is still not a lesson |
+| A lesson ended "If the failure recurs, check whether those steps apply", so Claude ran the command, saw it fail, then applied the lesson | It now ends "Before running it again, check whether that step is needed first." It is still a check, not an order, because a step in between can be unrelated |
+| A read-only command such as `ls -la config` got a reminder about "never edit config/prices.json" through the folder name | `PreToolUse` no longer brings up write-only `protect_path` rules for read-only commands. Writes are unchanged |
+| Found in the live re-run of the first fix: the retry `./seed-data.sh && ./smoke.sh; echo EXIT=$?; cd .. && git status --short` had read-only commands after the exit probe, so its exit code was ignored and no lesson was made | The probe may now be followed by read-only commands; a write after it still makes it unreliable, and the last probe still wins when there are several |
+| Same re-run: `cat scripts/seed-data.sh && sed -n 180,230p .engram/memory.json` was listed as a fix step, because `sed` was not known as read-only | `sed` counts as read-only; `sed -i` / `--in-place` is still a write |
+| After `policy {block:true}` memory.json still said `level: advisory` (the guardian already blocked from `requested: block`) | `policy` stores `level: block` when the rule can block |
+
 ## Not verified here
 
 - Failure learning, end conditions, CLAUDE.md supersession and folder scoping were exercised live only through the hook-level tests and the earlier scripted sandbox run, not in a real `claude` session.
