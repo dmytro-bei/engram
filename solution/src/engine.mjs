@@ -547,7 +547,7 @@ export function postTool(input) {
     transact(root, (d) => { settled = settleProvenance(d, ids[0], v.verified, v.verified && v.quote && scanValue(v.quote).ok ? v.quote : null); });
     writeMemoryMd(root, load(root));
     if (settled) out.context = v.verified
-      ? `ENGRAM: [${ids[0]}] matched the user's own words — stored as the user's explicit ${settled.type}${settled.enforce ? '; its rule can escalate to blocking if broken' : ''}.`
+      ? `ENGRAM: [${ids[0]}] matched the user's own words — stored as the user's explicit ${settled.type}${settled.enforce ? (settled.enforcement.requested === 'block' ? '; its rule now blocks any matching action' : '; its rule can escalate to blocking if broken') : ''}.`
       : `ENGRAM: [${ids[0]}] could not be traced to the user's own words, so it is stored as an unconfirmed inference (advisory only, never enforced). If the user did say it, ask them to confirm.`;
     return out;
   }
@@ -750,7 +750,7 @@ export function recallOp({ query = '', path: p = null, all = false } = {}, { cwd
     return live.length ? `${live.length} active memories:\n${live.map((m) => renderMemory(m)).join('\n')}` : 'No active memories yet.';
   }
   const rel = p ? relToRoot(root, p) : null;
-  const hits = rank(doc, buildQuery({ text: query, paths: rel ? [rel] : [] }), { limit: 10, minScore: 0.5, includeWritten: true });
+  const hits = rank(doc, buildQuery({ text: query, paths: rel ? [rel] : [] }), { limit: 10, minScore: 0.5, includeWritten: true, gate: false });
   return hits.length ? hits.map((h) => renderMemory(h.m, { why: h.why.join(', ') })).join('\n') : 'Nothing relevant in memory.';
 }
 

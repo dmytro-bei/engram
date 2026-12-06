@@ -176,6 +176,17 @@ A live pass on ed10c6e in WSL Ubuntu 26.04 (real Claude Code through `./try-plug
 | Same re-run: `cat scripts/seed-data.sh && sed -n 180,230p .engram/memory.json` was listed as a fix step, because `sed` was not known as read-only | `sed` counts as read-only; `sed -i` / `--in-place` is still a write |
 | After `policy {block:true}` memory.json still said `level: advisory` (the guardian already blocked from `requested: block`) | `policy` stores `level: block` when the rule can block |
 
+## Demo rehearsal fixes (2026-12-06)
+
+A live headless rehearsal of the demo flow in WSL (fresh synthetic copy, working-tree plugin through `./try-plugin`) covered all six jobs. It led to one requested change and found three problems. Each has a test (`A block shows the enforced decision…` and `S2a` in `tests/scenarios.test.mjs`):
+
+| Problem | Fix |
+|---|---|
+| Requested: a block should say which decision it enforces, why, who made it and when | The deny reason lists `Why`, `Decided by` (or `Written in` for a CLAUDE.md/AGENTS.md rule), `Decided on` when a date was stated, otherwise `Recorded on`, and `Saved record: .engram/MEMORY.md, entry <id>`. Facts that weren't recorded are left out. The `remember` tool's `by` field now asks for the person who explicitly approved a decision, not whoever only proposed it. Storage and what gets blocked are unchanged |
+| With `remember {block:true}`, the verified-words message said the rule "can escalate to blocking if broken", so Claude doubted the block was on | Once the user's words are verified, the stored level becomes `block`, and the message says the rule now blocks |
+| `recall "mug price"` returned nothing for a rule scoped to `config/prices.json`, although its words and aliases match | An explicit `recall` search ignores the scope gate. Hints Claude gets unasked still apply only in scope |
+| After a fast-forward `git merge feature/x`, a rule ending "until feature/x is merged" stayed active, because "same commit as main" was read as "nothing merged yet" | When the tips are equal, main's reflog decides: a recorded `merge feature/x: Fast-forward` counts as merged. A new branch with no commits still does not |
+
 ## Not verified here
 
 - Failure learning, end conditions, CLAUDE.md supersession and folder scoping were exercised live only through the hook-level tests and the earlier scripted sandbox run, not in a real `claude` session.

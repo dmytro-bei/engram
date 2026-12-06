@@ -20,7 +20,7 @@ const TOOLS = [
         statement: str('One imperative line, e.g. "Use pnpm, not npm, for all package scripts".'),
         reason: str('Why — the user\'s reasoning if given.'),
         subject: str('Short topic key, e.g. "package-manager". Reuse the existing key when the topic is the same so the old memory is replaced.'),
-        by: str('Who decided it, if named (e.g. "Dana, tech lead").'),
+        by: str('Who decided it, if named (e.g. "Dana, tech lead"). In a team discussion this is the person who explicitly approved it, not whoever only proposed it or posted the message. Omit if no one is named.'),
         decidedOn: str('When it was decided, if the user said so. Resolve relative dates ("last Monday", "yesterday") to YYYY-MM-DD using today\'s date; otherwise short text such as "Q3 planning". Omit if not stated (the recording date is kept anyway).'),
         quote: str('The user\'s exact words this comes from (used to verify provenance; never put secret values here).'),
         source: { type: 'string', enum: ['user', 'claude'], description: '"user" if the user said it, "claude" if it is your own inference.' },

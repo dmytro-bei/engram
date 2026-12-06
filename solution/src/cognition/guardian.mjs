@@ -119,11 +119,28 @@ export function evaluate(doc, root, toolName, input, session) {
   return { action: a, decision: denies.length ? 'deny' : warns.length ? 'warn' : 'allow', denies, warns };
 }
 
+/**
+ * Provenance lines for a blocked rule, from the saved record only: who (the named decider or
+ * the file a written rule comes from; a bare "user" is not a name), and when (the stated
+ * decision date, else the date ENGRAM recorded it, labelled as such). Unknown parts are left out.
+ */
+function provenance(m) {
+  const out = [];
+  const by = m.source?.by;
+  if (by && by !== 'user') out.push(m.source.authority === 'written' ? `Written in: ${by}` : `Decided by: ${by}`);
+  const decided = m.decidedOn && (m.decidedOn.date || m.decidedOn.text);
+  if (decided) out.push(`Decided on: ${decided}`);
+  else if (m.createdAt) out.push(`Recorded on: ${m.createdAt.slice(0, 10)}`);
+  out.push(`Saved record: .engram/MEMORY.md, entry ${m.id}`);
+  return out;
+}
+
 export function denyMessage(denies) {
   const lines = denies.map(({ m, why }) => {
     const n = m.enforcement.violations;
     const hist = n ? ` It was already broken ${n} time${n > 1 ? 's' : ''}, so ENGRAM now blocks it.` : ' The user asked for this rule to be enforced.';
-    return `• [${m.id}] "${m.statement}"${m.reason ? ` — why: ${m.reason}` : ''}. This action ${why}.${hist}`;
+    return [`• Rule [${m.id}]: "${m.statement}"`, ...(m.reason ? [`Why: ${m.reason}`] : []), ...provenance(m), `This action ${why}.${hist}`]
+      .join('\n  ');
   });
   return `ENGRAM blocked this action before it ran.\n${lines.join('\n')}\n`
     + 'Do not retry it in another form (other tool, shell redirection, another path). Find a compliant alternative, '

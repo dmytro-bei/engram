@@ -73,6 +73,21 @@ test('S2 temporary rule ends when its git condition is met', async () => {
   assert.doesNotMatch(ctxOf(w2), /web\/billing/);
 });
 
+test('S2a a fast-forward merge also ends the rule; a fresh branch at the same commit does not', async () => {
+  // Live rehearsal: `git merge feature/tax-rounding` fast-forwarded main, and the rule stayed active.
+  const { branchMerged } = await import('../src/core/git.mjs');
+  const dir = tmpProject({ files: { 'src/tax.js': 'x\n' } });
+  git(dir, 'checkout', '-q', '-b', 'feature/fresh'); git(dir, 'checkout', '-q', 'main');
+  assert.equal(branchMerged(dir, 'feature/fresh', 'main').state, 'not_met', 'a new branch with no commits is not merged');
+  git(dir, 'checkout', '-q', '-b', 'feature/tax-rounding'); git(dir, 'commit', '-q', '--allow-empty', '-m', 'rounding'); git(dir, 'checkout', '-q', 'main');
+  const said = 'leave src/tax.js alone until feature/tax-rounding is merged into main';
+  await rememberAsClaude(dir, { type: 'temporary_constraint', subject: 'tax-freeze', statement: 'Do not modify src/tax.js until feature/tax-rounding is merged into main', quote: said, scope: { paths: ['src/tax.js'] }, expires: [{ kind: 'branch_merged', branch: 'feature/tax-rounding', into: 'main' }] }, [said]);
+  assert.equal(branchMerged(dir, 'feature/tax-rounding', 'main').state, 'not_met');
+  git(dir, 'merge', '-q', '--ff-only', 'feature/tax-rounding');
+  assert.equal(branchMerged(dir, 'feature/tax-rounding', 'main').state, 'met');
+  assert.match(start(dir, 'B'), /EXPIRED: "Do not modify src\/tax\.js.*fast-forward merged into main/s);
+});
+
 test('S2b unverifiable condition is not treated as met', async () => {
   const dir = tmpProject();
   await rememberAsClaude(dir, { type: 'temporary_constraint', statement: 'Keep the v1 API until feature/ghost is merged', expires: [{ kind: 'branch_merged', branch: 'feature/ghost' }] }, ['keep the v1 API until feature/ghost is merged']);
@@ -820,4 +835,38 @@ test('Linux QA rough edges: missing-file lessons, advice before the run, quiet r
   assert.equal(m.enforcement.level, 'block');
   assert.equal(decisionOf(hook(dir, 'PreToolUse', { session_id: 'Q5', tool_name: 'Edit', tool_input: { file_path: path.join(dir, 'config/prices.json'), old_string: '{}', new_string: '{"a":1}' } })), 'deny');
   assert.equal(fs.readFileSync(path.join(dir, 'config/prices.json'), 'utf8'), '{}\n');
+});
+test('A block shows the enforced decision, why, who and when from the saved record, and a pointer to it', async () => {
+  const dir = tmpProject({ files: { 'config/prices.json': '{ "mug": 8 }\n', 'config/labels.json': '{ "mug": "Mug" }\n' } });
+  await engine(dir);
+  const said = 'Keep the mug price at 8 until the demo is over, the price list is frozen for the video. Priya approved it on 2026-12-01. Block any edit to config/prices.json.';
+  const r = await rememberAsClaude(dir, { type: 'temporary_constraint', subject: 'mug-price', statement: 'Keep the mug price at 8; do not edit config/prices.json until the demo is over', reason: 'The price list is frozen for the demo video', by: 'Priya', decidedOn: '2026-12-01', quote: said, block: true, enforce: { kind: 'protect_path', paths: ['config/prices.json'] } }, [said]);
+  const edit = (file) => hook(dir, 'PreToolUse', { session_id: 'P1', tool_name: 'Edit', tool_input: { file_path: path.join(dir, file), old_string: '8', new_string: '9' } });
+  const res = edit('config/prices.json');
+  assert.equal(decisionOf(res), 'deny');
+  const why = res.json.hookSpecificOutput.permissionDecisionReason;
+  assert.ok(why.includes(`Rule [${r.id}]: "Keep the mug price at 8`), why);
+  assert.match(why, /\n  Why: The price list is frozen for the demo video\n/);
+  assert.match(why, /\n  Decided by: Priya\n  Decided on: 2026-12-01\n/);
+  assert.doesNotMatch(why, /Recorded on/, 'a stated decision date is shown instead of the recording date');
+  assert.ok(why.includes(`Saved record: .engram/MEMORY.md, entry ${r.id}`), why);
+  assert.match(why, /This action modifies config\/prices\.json/);
+  assert.notEqual(decisionOf(edit('config/labels.json')), 'deny', 'what gets blocked is unchanged');
+  assert.match(fs.readFileSync(path.join(dir, '.engram/MEMORY.md'), 'utf8'), new RegExp(r.id));
+  // Live rehearsal: once the user's words are verified, the requested block is stored and said plainly.
+  assert.match(r.post, /its rule now blocks any matching action/);
+  const E = await engine(dir);
+  assert.equal(E.load(dir).memories.find((x) => x.id === r.id).enforcement.level, 'block');
+  // Live rehearsal: an explicit search finds a path-scoped rule by its words; unasked hints keep the scope gate.
+  assert.ok(E.recallOp({ query: 'mug price' }, { cwd: dir }).includes(r.id));
+  assert.doesNotMatch(ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'P1', prompt: 'rename the cart helper in web/cart.js' })), new RegExp(r.id));
+
+  // No named decider and no stated date: only "Recorded on", no "Decided by"/"Decided on".
+  const dir2 = tmpProject({ files: { 'config/prices.json': '{}\n' } });
+  await engine(dir2);
+  const said2 = 'config/prices.json is generated, never edit it by hand. Block any edit to it.';
+  await rememberAsClaude(dir2, { type: 'constraint', subject: 'prices', statement: 'Never edit config/prices.json by hand', quote: said2, block: true, enforce: { kind: 'protect_path', paths: ['config/prices.json'] } }, [said2]);
+  const why2 = hook(dir2, 'PreToolUse', { session_id: 'P2', tool_name: 'Write', tool_input: { file_path: path.join(dir2, 'config/prices.json'), content: '{"a":1}' } }).json.hookSpecificOutput.permissionDecisionReason;
+  assert.match(why2, /\n  Recorded on: \d{4}-\d\d-\d\d\n/);
+  assert.doesNotMatch(why2, /Decided (by|on)|Why:/);
 });

@@ -152,6 +152,7 @@ export function settleProvenance(doc, id, verified, quote) {
     m.source.authority = 'explicit';
     m.source.role = 'user';
     m.source.quote = quote ? clip(quote, 160) : null;
+    if (m.enforce && m.enforcement.requested === 'block') m.enforcement.level = 'block'; // now the user's words, so it can block
     return m;
   }
   if (m.source.role === 'user' || m.source.authority === 'claimed') {

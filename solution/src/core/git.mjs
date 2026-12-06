@@ -47,7 +47,14 @@ export function branchMerged(root, branch, into) {
   if (src) {
     const tipSrc = git(root, ['rev-parse', src]);
     const tipTgt = git(root, ['rev-parse', tgt]);
-    if (tipSrc && tipSrc === tipTgt) return { state: 'not_met', evidence: `${branch} and ${target} point at the same commit (nothing merged yet)` };
+    if (tipSrc && tipSrc === tipTgt) {
+      // Same commit is either a fresh branch (nothing merged yet) or a fast-forward merge:
+      // the target's reflog tells them apart locally ("merge feature/x: Fast-forward").
+      const moves = git(root, ['reflog', 'show', '--format=%gs', '-n', '200', tgt]) || '';
+      const ff = moves.split('\n').some((s) => s.toLowerCase().startsWith(`merge ${branch.toLowerCase()}:`));
+      return ff ? { state: 'met', evidence: `${branch} was fast-forward merged into ${target}` }
+        : { state: 'not_met', evidence: `${branch} and ${target} point at the same commit (nothing merged yet)` };
+    }
     try {
       execFileSync('git', ['merge-base', '--is-ancestor', src, tgt], { cwd: root, stdio: 'ignore', timeout: 3000 });
       return { state: 'met', evidence: `${branch} is contained in ${target}` };

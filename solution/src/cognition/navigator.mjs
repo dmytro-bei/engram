@@ -15,7 +15,7 @@ function pathTokens(globs) {
 }
 
 /** Gate + score one memory against a query. Returns {score, why} or null (excluded). */
-export function scoreMemory(m, q, df = {}, n = 1) {
+export function scoreMemory(m, q, df = {}, n = 1, { gate = true } = {}) {
   const why = [];
   let score = 0;
   const qTokens = q.tokens || new Set();
@@ -31,14 +31,14 @@ export function scoreMemory(m, q, df = {}, n = 1) {
       const mentionedGlob = (q.mentioned || []).find((p) => m.scope.paths.some((g) => globToRegExp(g).test(p) || p.startsWith(g.replace(/\/?\*.*$/, ''))));
       if (mentionedGlob) { score += 4; why.push(`you mentioned ${mentionedGlob}`); }
       else if (mention && !q.paths?.length) { score += 2; why.push(`task mentions "${mention}"`); }
-      else if (!score) return null;
+      else if (!score && gate) return null;
     }
   }
   if (m.scope.tools.length && q.tool && !m.scope.tools.includes(q.tool)) return null;
   if (m.scope.keywords.length) {
     const kw = m.scope.keywords.find((k) => qTokens.has(k) || tokenize(k).some((t) => qTokens.has(t)));
     if (kw) { score += 2; why.push(`task is about "${kw}"`); }
-    else if (!score && !m.scope.paths.length) return null;
+    else if (!score && !m.scope.paths.length && gate) return null;
   }
   // Lexical relevance (idf-weighted overlap).
   const mt = new Set(tokenize(`${m.subject} ${m.statement} ${m.reason || ''} ${m.scope.keywords.join(' ')} ${(m.aliases || []).join(' ')}`));
@@ -59,14 +59,16 @@ export function buildQuery({ text = '', paths = [], tool = null, command = null 
 /** A written rule from a file Claude Code already loads (CLAUDE.md and its imports): repeating it wastes context. */
 export const inModelContext = (m) => m.source.role === 'claude_md' && m.source.inContext !== false;
 
-export function rank(doc, query, { minScore = 1.2, limit = 6, exclude = new Set(), includeWritten = false } = {}) {
+// gate:false is for an explicit search (the recall tool): scope decides when a memory is brought up
+// unasked, not whether a direct search can find it.
+export function rank(doc, query, { minScore = 1.2, limit = 6, exclude = new Set(), includeWritten = false, gate = true } = {}) {
   const live = doc.memories.filter((m) => isEffective(m) && !exclude.has(m.id) && (includeWritten || !inModelContext(m)));
   // Term rarity is measured over the whole store, so excluding already-shown memories does not
   // shift the scores of the rest (it made a relevant hit drop under the floor).
   const all = doc.memories.filter(isEffective);
   const df = {};
   for (const m of all) for (const t of new Set(tokenize(`${m.subject} ${m.statement} ${(m.aliases || []).join(' ')}`))) df[t] = (df[t] || 0) + 1;
-  return live.map((m) => ({ m, r: scoreMemory(m, query, df, all.length) }))
+  return live.map((m) => ({ m, r: scoreMemory(m, query, df, all.length, { gate }) }))
     .filter((x) => x.r && x.r.score >= minScore)
     .sort((a, b) => b.r.score - a.r.score)
     .slice(0, limit)
