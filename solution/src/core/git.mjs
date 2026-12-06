@@ -66,13 +66,15 @@ export function branchMerged(root, branch, into) {
   return { state: 'unknown', evidence: `branch ${branch} not found locally; cannot verify the merge` };
 }
 
-/** Where did a removed path go? Looks for a rename in recent history. */
+const renameCache = new Map();
+/** Where did a removed path go? Looks for a rename in recent history (one git call per process). */
 export function renamedTo(root, relPath) {
-  // No pathspec: limiting to the old path would hide the new side of the rename.
-  const out = git(root, ['log', '-M', '--diff-filter=R', '--name-status', '--format=', '-n', '100'], 4000);
-  if (!out) return null;
-  for (const line of out.split('\n')) {
-    const parts = line.split('\t');
+  if (!renameCache.has(root)) {
+    // No pathspec: limiting to the old path would hide the new side of the rename.
+    const out = git(root, ['log', '-M', '--diff-filter=R', '--name-status', '--format=', '-n', '100'], 4000);
+    renameCache.set(root, out ? out.split('\n').map((l) => l.split('\t')) : []);
+  }
+  for (const parts of renameCache.get(root)) {
     if (!parts[0]?.startsWith('R') || !parts[2]) continue;
     if (parts[1] === relPath) return parts[2];
     if (parts[1].startsWith(relPath + '/')) {

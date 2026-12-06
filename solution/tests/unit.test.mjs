@@ -26,7 +26,7 @@ const C = {
 test('firewall: detects every canary format', () => {
   for (const [k, v] of Object.entries(C)) assert.ok(scanString(`note: ${v} here`), `missed ${k}`);
   assert.ok(scanString('export DB_PASSWORD=correcthorse'));
-  assert.ok(scanString('Authorization: Bearer abcdefghijklmnop1234'));
+  assert.ok(scanString('Authorization: ' + 'Bearer ' + 'abcdefghijklmnop1234'));
 });
 
 test('firewall: no false positives on ordinary memory text', () => {

@@ -257,6 +257,27 @@ test('S12 works without git and with no prior state', () => {
   assert.ok(fs.readFileSync(path.join(dir, '.engram/.gitignore'), 'utf8').includes('*'));
 });
 
+test('Extensions: repeated failures become a lesson; decay retires unused inferences; twin + file evidence', async () => {
+  const dir = tmpProject({ files: { 'pnpm-lock.yaml': '', 'config/app.yaml': 'cache: redis\n' } });
+  for (const s of ['A', 'A', 'B']) hook(dir, 'PostToolUseFailure', { session_id: s, tool_name: 'Bash', tool_input: { command: 'make e2e' }, error: 'make: playwright: command not found' });
+  const E = await engine(dir);
+  const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
+  assert.match(lesson.statement, /`make e2e` keeps failing.*command not found: playwright/);
+  assert.match(ctxOf(pre(dir, 'C', 'Bash', { command: 'make e2e' })), /keeps failing/);
+  E.rememberOp({ type: 'fact', statement: 'Old guess about the build cache', source: 'claude' }, { cwd: dir });
+  await rememberAsClaude(dir, { type: 'preference', statement: 'Use npm install for dependencies' }, ['use npm install for dependencies']);
+  await rememberAsClaude(dir, { type: 'fact', statement: 'The cache backend is Redis', evidence: [{ kind: 'file_contains', path: 'config/app.yaml', text: 'cache: redis' }] }, ['the cache backend is redis']);
+  E.twinOp({ cwd: dir });
+  assert.match(E.doctorOp({}, { cwd: dir }), /says npm but the lockfile in the repo is for pnpm/);
+  const { transact } = await import('../src/core/store.mjs');
+  transact(dir, (d) => { const m = d.memories.find((x) => x.statement.startsWith('Old guess')); m.createdAt = '2020-01-01T00:00:00.000Z'; });
+  fs.writeFileSync(path.join(dir, 'config/app.yaml'), 'cache: memcached\n');
+  const out = E.reconcileOp({ cwd: dir });
+  assert.match(out, /Old guess.*→ retired|retired: Old guess/s);
+  assert.match(out, /stale: The cache backend is Redis.*no longer contains/s);
+  assert.equal(E.load(dir).memories.find((m) => m.statement.startsWith('Use npm')).lifecycle.state, 'active', 'explicit rules never decay');
+});
+
 test('Extensions: replay, doctor, graph, history, explain path', async () => {
   const dir = tmpProject({ files: { 'CLAUDE.md': '- Always run lint\n- Always run lint\n' } });
   await rememberAsClaude(dir, { type: 'constraint', statement: 'Never touch vendor files', enforce: { kind: 'protect_path', paths: ['vendor/**'] } }, ['never touch vendor files']);

@@ -1,0 +1,13 @@
+{
+  "name": "engram-claude-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ENGRAM: self-evolving project memory for Claude Code (plugin source). No runtime dependencies.",
+  "license": "MIT",
+  "engines": { "node": ">=18.17" },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:unit": "node --test tests/unit.test.mjs",
+    "test:scenarios": "node --test tests/scenarios.test.mjs"
+  }
+}

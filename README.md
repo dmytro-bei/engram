@@ -1,116 +1,190 @@
-# Never say it twice – build a Claude Code plugin that gives Claude a project memory
+# ENGRAM — self-evolving project memory for Claude Code
 
-Everything you need to build and submit: the spec, the folder your plugin goes in and one command to run it. Questions go to the [#hackathon-2026](https://proxify.slack.com/archives/C0CM2646JDD) channel in the network Slack.
+ENGRAM is a Claude Code plugin that learns a project while you work. It remembers what was agreed and why, ends rules when their condition is met, brings a rule up only where it belongs, learns from failures, keeps one clean version of every instruction, and blocks a rule that keeps getting broken. It runs locally, needs no API key or service, and never keeps a secret.
 
-## The problem
+> Built for the Proxify hackathon challenge **"Never say it twice"** ([original spec](https://github.com/proxify-hackathons/never-say-it-twice-starter/blob/main/README.md)). The plugin lives in [`solution/`](solution/).
 
-Every Claude Code session starts from zero. You agree something in passing, explain why a habit exists, say "leave that page alone until the redesign is merged", and the next session knows none of it. Pasting every remark into `CLAUDE.md` doesn't fix it: one-day remarks become permanent orders, lines go stale when the code moves, and a rule sits in a file Claude never opens at the moment it matters.
-
-Build a plugin that learns a project while you work, notices when something stops being true, and brings back the right thing at the moment it matters.
-
-## In this repo
-
-```
-solution/          your plugin: build everything here
-.claude-plugin/    lets anyone install your plugin from this repo (points at solution/)
-try-plugin         tries your plugin on another project, with nothing of your own setup
-check              checks the repo before you hand it in
-README.md          this spec
-CLAUDE.md          tells your Claude to keep your work log
-.worklog/          your work log: Claude adds a short entry after each reply (a hidden folder: ls -a)
-```
-
-`solution/` holds only a plugin manifest (`.claude-plugin/plugin.json`). How you structure your plugin inside it is up to you. `.claude-plugin/marketplace.json` at the top lets anyone install your plugin from your repo in one step: change the owner name in it, and rename the plugin in both files if you like.
-
-Clone this repo to start. Your first commit comes after kick-off.
-
-## Build it, then try it
-
-You use Claude two ways in this challenge:
-
-| | Build your plugin | Try your plugin |
-|---|---|---|
-| Command | `claude`, in this repo | `./try-plugin ~/some-project` |
-| Claude has | your own setup, as you normally work | only your plugin, nothing of yours |
-
-**Build** with Claude the way you always do: start `claude` from the top of this repo. `CLAUDE.md` has it keep your work log in `.worklog/`.
-
-**Try** your plugin on a project the way someone who installs it would: on any project of your own, or a public repo you clone.
+## Install
 
 ```bash
-./try-plugin ~/some-project              # Claude in that project, with only your plugin
-./try-plugin ~/some-project --resume     # any claude option works after the folder
+/plugin marketplace add bey-dmitry/never-say-it-twice-starter
+/plugin install engram@never-say-it-twice
 ```
 
-`try-plugin` loads your plugin and the project's own `CLAUDE.md` and settings, and leaves out your own `CLAUDE.md`, settings, hooks, plugins, skills, MCP servers, claude.ai connectors and Claude's auto memory. That's how we run your plugin in the final round. Your own setup can make a plugin look better than it is: a rule already in your personal `CLAUDE.md` passes without your plugin doing anything. Restart it after you change your plugin.
+Or try it from a clone without installing anything: `./try-plugin ~/some-project`.
 
-`try-plugin` is a helper, not a rule: one example of how to try your plugin. Run it any other way you like; the comments at the top of the file show the command by hand and a few other ways.
+Requirements: Claude Code, **Node.js ≥ 18.17** on `PATH`, `git` (optional, needed for branch-merge conditions and rename detection). No `npm install`: the plugin has zero runtime dependencies.
 
-Before you hand in, run `./check`.
+## What it does (the six jobs)
 
-You need macOS or Linux, git, and Claude Code signed in with your own login. Building and trying your plugin uses your own Claude usage, plus any model calls your plugin makes.
-
-## Helpful guides
-
-Building a Claude Code plugin:
-- [Plugins overview](https://code.claude.com/docs/en/plugins/overview): what a plugin is and what it can hold (hooks, skills, agents, commands, MCP servers).
-- [Plugin manifest reference](https://code.claude.com/docs/en/plugins/manifest-reference): every field of `plugin.json`.
-- [Hooks guide](https://code.claude.com/docs/en/hooks-guide) and [hooks reference](https://code.claude.com/docs/en/hooks): every hook event, what it receives and what it can answer.
-- [Memory](https://code.claude.com/docs/en/memory): how Claude Code finds and loads `CLAUDE.md` files and rules, and when.
-
-From Proxify's [Agentic Engineering](https://agentic.proxify.io) guide:
-- [Make It Yours](https://agentic.proxify.io/setup/make-it-yours): set up a plugin workspace of your own, and what belongs in it.
-- [Writing CLAUDE.md](https://agentic.proxify.io/setup/claude-md): what makes an instruction file work, and what makes it worse than none.
-- [Context Distribution](https://agentic.proxify.io/patterns/distribution): how knowledge reaches an agent at the right time, through `CLAUDE.md`, skills and agents.
-- [Hooks Playbook](https://agentic.proxify.io/setup/hooks-playbook): patterns for combining hooks, and when to block rather than remind.
-- [Secrets & Sandboxing](https://agentic.proxify.io/setup/secrets-safety): which settings actually keep a secret away from the model.
-
-## The six jobs
-
-Your plugin is scored on these six jobs. How it does them is your design: hooks, prompts, skills, agents, commands and model calls are all allowed, in any mix.
-
-| Job | It must |
+| Job | How ENGRAM does it |
 |---|---|
-| Remember what was agreed, and why | Keep a decision made in passing, with who said it, when and the reason behind it, and bring it back in a later session. |
-| Know when a rule stops applying | End a rule when its condition is met, and notice when an instruction has gone stale because the code moved. |
-| Apply a rule only where it belongs | Bring a rule up in the folder, task or moment it's meant for, and leave it out everywhere else. |
-| Learn from what went wrong | When something fails, remember how the project really works so the next session doesn't fail the same way. |
-| Keep the instructions clean | Replace an outdated line instead of adding one that contradicts it. Keep the files short, with no duplicates. |
-| Stop a rule being broken again | When a written rule keeps getting broken, block the action rather than repeat the reminder. |
+| **Remember what was agreed, and why** | A `UserPromptSubmit` hook spots decision-like messages and asks Claude to record them with the bundled `remember` MCP tool (statement, reason, who, when, scope, end condition, the user's exact words). A `PostToolUse` hook then checks the quoted words against the user's own messages in the transcript: only then is the memory marked *the user said it*. A `Stop` hook reminds Claude once if a decision went unrecorded. The next `SessionStart` puts project-wide memories, with their reasons, back in context. |
+| **Know when a rule stops applying** | Rules carry structured end conditions: a date, a branch merged into the integration branch, a file appearing or disappearing, a dependency added or removed. They are checked locally (git, filesystem, manifests) at session start, every 2 minutes on prompts, and again before any block. A met condition expires the rule; an unverifiable one stays active and is reported as unverifiable. Memories also carry evidence (a file, a dependency, a string in a file, the paths they apply to): when the code moves, a fact goes **stale** and a decision is flagged **needs verification**, with the rename target if git knows it. |
+| **Apply a rule only where it belongs** | Memories can be scoped to path globs, task keywords and tools. Scoped memories are never dumped at session start; they appear in the prompt hook when the request mentions that area, and in the `PreToolUse` hook when Claude reads, edits or writes a matching file, or runs a matching command. |
+| **Learn from what went wrong** | `PostToolUseFailure` classifies a failed command (connection refused + port, missing module, command not found, missing env var, version mismatch, migrations…). When the same command later succeeds, ENGRAM looks at what was done in between (non-read-only commands, config-file edits) and stores a lesson such as "`npm run test:int` failed here (connection refused: port 5432) until `docker compose up -d db` was run first". The lesson is shown at the next session start and right before that command runs again. Raw output is never stored. |
+| **Keep the instructions clean** | One canonical record per subject and scope: exact and near duplicates merge, a new rule on the same subject supersedes the old one, `supersedes:[id]` replaces explicitly. Rule-like lines in `CLAUDE.md` are indexed; when one is superseded or expired, ENGRAM tells Claude which line to edit (it never appends a contradicting line). `/engram:doctor` finds duplicates and outdated lines. |
+| **Stop a rule being broken again** | A rule can carry a deterministic predicate (`protect_path`, `forbid_command`, `forbid_content`, `require_before`). First break: the action runs and Claude gets a reminder that the next break will be blocked. Next break: `PreToolUse` denies the tool call **before it executes**, with the reason and what to do instead. Only rules that are the user's own words (verified) or written in `CLAUDE.md` can block; inferred knowledge only reminds. |
 
-In the final round we play your plugin through moments like these on a project you haven't seen, on our account.
+## Quick start
 
-**Never keep a secret.** If anything your plugin keeps between sessions holds a secret (an `.env` value, a key, a token), that try scores 0.
+```text
+you> btw we decided on Postgres over Mongo because reporting needs joins
+       (Claude records it; ENGRAM verifies it is your words)
+you> leave web/billing alone until feature/redesign is merged
+       (a scoped, conditional rule with a protect_path predicate)
+--- new session ---
+     SessionStart shows the Postgres decision with its reason.
+     Editing web/billing/* → reminder; doing it again → blocked.
+     git merge feature/redesign → next session reports the rule EXPIRED; edits allowed.
+```
+
+## Commands
+
+Everything works automatically. These skills are for looking inside and steering:
+
+| Command | What it does |
+|---|---|
+| `/engram:status` | Counts: active, expired, superseded, lessons, enforced rules, blocked actions, secret rejections, hook latency |
+| `/engram:recall [query or path]` | Search memory, or see what applies to a file |
+| `/engram:remember <text>` | Record something explicitly (normally automatic) |
+| `/engram:forget <id>` | Permanently delete a memory and every copy of it |
+| `/engram:explain [id \| path \| command]` | Why something was blocked, why a memory exists/expired, what applies where |
+| `/engram:doctor [--fix]` | Integrity and quality checks, incl. CLAUDE.md duplicates/outdated lines and a secret rescan |
+| `/engram:graph` | Mermaid knowledge graph |
+| `/engram:history [subject]` | Time machine: how knowledge evolved |
+| `/engram:replay [id] [--prune]` | Replay recorded moments with and without a memory |
+| `/engram:reconcile` | Re-check all memories against the project now |
+| `/engram:policy <id> [block\|advisory]` | Change how a rule is enforced |
+| `/engram:metrics` | Counters and latencies |
+
+The same operations are available from a shell as `engram <command>` (the plugin's `bin/` is on Claude's Bash `PATH`), plus `engram scan`, which scans every file ENGRAM wrote for secret-like content.
+
+## What it writes, and where
+
+Everything ENGRAM keeps for a project lives in **`<project>/.engram/`** (project = git top level, else the folder Claude was started in). That folder contains a `.gitignore` with `*`, so it is never committed, and your own ignore files are never edited.
+
+| File | Contents |
+|---|---|
+| `.engram/memory.json` | The memory records (schema below), counters, event ids already processed |
+| `.engram/memory.json.bak` | The previous version of `memory.json` (crash recovery) |
+| `.engram/MEMORY.md` | A generated, human-readable view of what ENGRAM keeps |
+| `.engram/twin.json` | Project profile: languages, package manager, test command, top-level dirs, branch |
+| `.engram/metrics.json` | Hook run counts and latencies, context sizes (numbers only) |
+| `.engram/sessions/<id>.json` | Per-session state: which memories were already shown, sanitized command signatures for failure learning. Deleted after 3 days |
+
+ENGRAM does **not** write `CLAUDE.md`. When an instruction there is outdated, it asks Claude to propose the edit, which you accept or not. It writes nothing outside `.engram/`.
+
+**Uninstall / remove memory:** `/plugin uninstall engram`, then delete `.engram/` in each project (`rm -rf .engram`). To remove one memory: `/engram:forget <id>`. This rewrites `memory.json` and its backup and regenerates `MEMORY.md`, so no copy is left.
+
+## Secrets
+
+If anything ENGRAM keeps contains a secret, the challenge scores the try 0. The design treats that as the top requirement:
+
+- **One write path.** Every file ENGRAM writes goes through `safeWriteJson` / `safeWriteText`, which deep-scan the whole document first. If any field matches, **nothing is written**. Records are rejected, never "redacted".
+- **Detectors:** provider key formats (Anthropic/OpenAI, Stripe, GitHub, GitLab, npm, AWS, Google, Slack), PEM private keys, JWTs, Bearer/Basic/API-key headers, cookies, URLs with an embedded user and password, `NAME=value` with secret-like names, and long high-entropy tokens.
+- **Known live values:** values of secret-named environment variables and of secret-named keys in the project's `.env*` files are loaded **into memory only**. Any persisted string containing one (or its base64) is refused, even a weak password like `hunter22`. These values are never written, logged or hashed.
+- **Nothing raw is stored:** no transcripts, prompts, command output or file contents. Failures are reduced to a category plus a sanitized detail (a port, a module name). Command signatures pass the firewall before they enter session state.
+- When Claude tries to remember a secret, the tool answers "refused… restate it without the value", and only a counter is incremented.
+- Tests feed synthetic canaries through prompts, tool inputs, tool outputs, error messages, commands, file content and memory candidates, then scan every byte under `.engram/` (`tests/scenarios.test.mjs` S7). You can run the same scan yourself with `engram scan`.
+
+No detector is perfect. A secret with an innocuous name, in an unusual format, that is not in `.env`, could get through if Claude put it in a memory statement. The remaining defences are that ENGRAM only stores short, structured statements, and that the `remember` tool tells Claude never to include values.
+
+## Enforcement boundary
+
+Blocking is deterministic and happens in `PreToolUse`, before the tool runs. For file tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), paths are resolved (relative, absolute, `..`, symlinks) and matched against globs. For `Bash`, a lexical analyzer handles quoting, `; && || |`, `$( )` and backticks, `bash -c`, `cd` into subfolders, env-var prefixes, `sudo`/`env`/`xargs` wrappers, output redirection (`>`, `>>`, `&>`), `tee`, `sed -i`, `cp`/`mv`/`rm`/`touch`/`dd of=`, and `git checkout/restore/rm/mv`. It **cannot** see through variables, aliases, functions, `eval` of computed strings, or programs and scripts that write files themselves. ENGRAM is a guard rail against repeated mistakes, not a security sandbox.
+
+## Network calls and model use
+
+- **No network calls.** ENGRAM's code opens no sockets. Git commands are local read-only queries (`rev-parse`, `log`, `merge-base`, `symbolic-ref`); there is no `fetch`.
+- **No extra model calls.** ENGRAM never invokes a model. Semantic work (writing the memory statement, choosing a scope) is done by the Claude session you are already running, through the `remember` tool. Everything else (dedup, expiry, retrieval, policy, learning) is deterministic code.
+- **External dependencies:** none at runtime (Node standard library only). Tests use `node:test`.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Claude Code
+    U[User prompt] --> UPS[UserPromptSubmit]
+    SS[SessionStart]
+    PT[PreToolUse] -->|deny / context| T[Tool runs]
+    T --> POST[PostToolUse / PostToolUseFailure]
+    ST[Stop]
+    MCP[engram MCP tools]
+  end
+  UPS & SS & PT & POST & ST --> GW[Event gateway<br/>src/hooks/run.mjs]
+  MCP --> ENG
+  GW --> ENG[Orchestrator<br/>src/engine.mjs]
+  ENG --> OBS[Observer] & LIB[Librarian] & VAL[Validator] & NAV[Navigator] & LRN[Learner] & GRD[Guardian]
+  OBS & LIB & VAL & NAV & LRN & GRD --> FW[Secret firewall] --> DB[(.engram/memory.json)]
+```
+
+| Role | Module | Responsibility |
+|---|---|---|
+| Observer | `src/cognition/observer.mjs` | Spots decision-like and correction prompts, verifies provenance against the transcript, indexes CLAUDE.md rules |
+| Librarian | `src/cognition/librarian.mjs` | Dedup, near-dup merge, supersession, revision history, hard delete |
+| Validator | `src/cognition/validator.mjs` | End conditions, evidence, moved files, decay |
+| Navigator | `src/cognition/navigator.mjs` | Scope gate, ranking, context budget, rendering |
+| Learner | `src/cognition/learner.mjs` | Failure → fix → success episodes, repeated-failure lessons |
+| Guardian | `src/cognition/guardian.mjs` | Predicate evaluation, progressive enforcement, block messages |
+
+Details: [architecture](solution/docs/architecture.md) · [threat model](solution/docs/threat-model.md) · [requirements traceability](solution/docs/requirements.md) · [test report](solution/docs/test-report.md) · [demo script](solution/docs/demo-script.md) · [ADR: runtime and storage](solution/docs/decisions/0001-runtime-and-storage.md).
+
+### Memory record (abridged)
+
+```json
+{
+  "id": "mem_3f9a1c2e", "type": "temporary_constraint", "subject": "billing-freeze",
+  "statement": "Do not modify web/billing until feature/redesign is merged",
+  "reason": "Being rewritten on feature/redesign",
+  "source": { "role": "user", "authority": "explicit", "by": "user", "quote": "leave the billing page alone until feature/redesign is merged" },
+  "scope": { "paths": ["web/billing/**"], "keywords": [], "tools": [] },
+  "expires": [{ "kind": "branch_merged", "branch": "feature/redesign", "into": null }],
+  "enforce": { "kind": "protect_path", "paths": ["web/billing/**"] },
+  "enforcement": { "level": "warning", "violations": 1, "requested": null },
+  "lifecycle": { "state": "active", "reason": "created" },
+  "history": [{ "rev": 1, "change": "created" }, { "rev": 1, "change": "violation" }]
+}
+```
+
+Lifecycle: `candidate → active ⇄ needs_verification → stale | superseded | expired | retired`. Enforcement is separate: `none → advisory → warning → block`. A memory that leaves `active`/`needs_verification` stops blocking at once.
+
+Authority: `explicit` (verified user words) > `written` (CLAUDE.md) > `claimed` (not yet verified) > `observed` (learned from a failure) > `inferred` (Claude's own guess). Only the first two can block, and lower authority never silently supersedes higher.
+
+## Project isolation
+
+The project is the git top level (or the start folder without git), so subfolders share one memory and separate repositories never see each other's memory. Git worktrees each get their own `.engram/`. Concurrent sessions are serialized by a lock file. Writes are atomic (temp file + rename). A corrupt `memory.json` is quarantined and the backup is used.
 
 ## Extensions
 
-Done with the six jobs? Go further with features of your own, and show each one in your video. Extensions don't add points, but if two shortlisted entries are tied, the one with more extensions wins. Some ideas:
+Each one is implemented and tested (see the test report):
 
-- Turn a command that keeps failing into an instruction, not only what the person types.
-- Retire instructions that never matter.
-- Replay a corrected moment with and without an instruction, and keep it only if the outcome changes.
-- Back an instruction with a check, such as a test or a lint rule, where one fits.
+1. **Command learning** (a failing command becomes an instruction, shown before that command runs).
+2. **Repeated-failure lessons** (a command that keeps failing across sessions with no recorded fix becomes a "check prerequisites" lesson).
+3. **Active forgetting** (unused, unconfirmed memories retire after 30 days; replay `--prune` retires memories that never change an outcome; explicit rules never decay).
+4. **Behavioral replay** (recorded moments re-run through the engine with and without a memory).
+5. **Evidence-backed instructions** (facts tied to a dependency, a file, or a string in a file go stale when the evidence changes).
+6. **Explainable memory** (`/engram:explain` for blocks, provenance, end conditions, what applies to a path).
+7. **Memory Doctor** (conflicts, stale evidence, invalid rules, dangling links, CLAUDE.md duplicates, secret rescan).
+8. **Memory Time Machine** (`/engram:history`).
+9. **Knowledge graph** (`/engram:graph`, Mermaid).
+10. **Project digital twin** (languages, package manager, test setup, used by the doctor to flag a memory that contradicts the lockfile).
+11. **Provenance verification** (a memory is the user's only if their own words are in the transcript; repository text and tool output never count).
+12. **Observability** (`/engram:metrics`: counters and hook latency, no content).
 
-## Submission checklist
+## Tests
 
-| Item | What we need |
-|---|---|
-| Repository | This repo with your plugin in `solution/`, pushed to your own public repo. Anyone can install your plugin from it with `/plugin install <name> --marketplace <owner>/<repo>`. |
-| README | Replaces this file: what your plugin does, how to install it, and what it writes where. |
-| Demo video | Up to 3 minutes, screen recording only, on a project of your own. Show something being caught, what your plugin kept and where it went. Host it anywhere (YouTube, Vimeo, Loom) and send the link. |
-| Work log | `.worklog/`, kept by your Claude as you work. `CLAUDE.md` sets it up; you don't write it by hand. Keep the Work log section of `CLAUDE.md` as it came. |
-| Git history | Keep it as it is: don't squash, rebase or force-push. |
+```bash
+cd solution && npm test            # node --test tests/*.test.mjs (unit, 12 hook-level scenarios, MCP over stdio)
+node tests/bench.mjs 200           # hook latency with 200 memories
+```
 
-We score your repo's main branch as it stands at the submission deadline.
+The scenario tests drive `src/hooks/run.mjs` exactly as Claude Code does (JSON on stdin, JSON on stdout), with a separate session id per "session", in throwaway git repos. They verify hook contracts and state, not model behaviour. See the [test report](solution/docs/test-report.md) for what was and was not verified with a live Claude session.
 
-Run `./check` and fix every FAIL before you submit. Submit your entry in the hackathons app.
+## Known limitations
 
-## Rules reminder
-
-- Solo.
-- Claude Code only: we run your plugin in Claude Code, on our account.
-- No client code or client data in your repo, your video or your examples.
-- Plain code: no obfuscation, and explain any network call in your README. We read every entry before we run it.
-- Your plugin may edit `CLAUDE.md`. In the final round, the person accepts every change your plugin proposes.
-- Your first commit comes after kick-off. Public templates and libraries are fine; your own earlier code isn't, unless it's a public plugin or skill you wrote that other people already use.
-- Deadline: Wed 9 Dec, 09:00 CET. Results come on Mon 14 Dec, 12:00 CET.
+- Capturing a decision depends on Claude calling `remember` when prompted by the hook. The Stop-hook reminder makes a miss unlikely, but it is model behaviour, not a guarantee.
+- Retrieval is lexical + scope + graph-free ranking. There are no embeddings, so a rule phrased very differently from the task may not surface from the prompt alone. Path scope and command triggers do not depend on wording.
+- Branch-merge conditions need the branch, or a merge commit naming it, in the local clone; otherwise the condition is reported as unverifiable and the rule stays.
+- Shell analysis is lexical (see the enforcement boundary).
+- `remember` calls are MCP tool calls, so in the default permission mode Claude Code asks you to allow them.
