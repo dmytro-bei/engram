@@ -2,7 +2,7 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
-## Deterministic automated tests: 44 / 44 pass (incl. regression checks from the sandbox run and the field test)
+## Deterministic automated tests: 48 / 48 pass (incl. regression checks from the sandbox run and the field test)
 
 | Test | What it proves |
 |---|---|
@@ -113,6 +113,20 @@ With `ENGRAM_DEBUG=1`, a refused write now names the field and the matching vari
 | 9 | A synthetic GitHub-style token pasted in a "remember" request | Claude stored the procedure without the value. `engram scan` over `.engram/` (15 files): PASS. The token is in Claude Code's own session transcript (`~/.claude/projects/`), which the plugin does not write |
 
 Sessions 4–6 were the failing runs before fix 2 and a debug run. The live runs also showed the Stop hook nudging after a pure question and after "don't change files". The prompt classifier now skips question sentences and one-off instructions about the current request.
+
+## Live re-test 2 (2026-12-06)
+
+The user re-ran 508ed0b in real Claude Code (Opus, six headless sessions on a clone of a Python/FastAPI project). Capture, cross-session recall, reminder-then-block, secret handling, branch-merge expiry and folder scoping held. It found these problems, now fixed, each with a regression test (`Live re-test 2: …` in `tests/scenarios.test.mjs`):
+
+| Problem seen live | Fix |
+|---|---|
+| Failure learning never fired: Claude ran `bash scripts/x.sh; echo "exit=$?"`, so the tool call always exited 0, and then ran the fix and retry as one command (`start-stub.sh && x.sh`) | A trailing `echo $?` / `printf … $?` probe is recognised; the real exit code is read from the output, and a non-zero code is recorded as a failure of the command before the probe. A later `fix && cmd` that succeeds produces the lesson, with only the parts before `cmd` as the fix |
+| A "just this once" exception the user granted was counted as a violation, so the next attempt was blocked | When the prompt grants an exception ("just this once", "make an exception", "I know the rule … but", "ignore the rule", …) and names the rule's path, command or id, matching actions in that request are allowed, logged as `exception` in the rule's history, and not counted. The next request is checked normally; an exception naming another target excuses nothing |
+| The Stop-hook nudge still added a closing message after "Don't modify any scripts" and after a list of chores | The nudge needs a strong cue (always/never/from now on/we decided/remember …); one-off instructions are removed first, and a list of 3+ items is a task unless an item says so. Weak cues still get the prompt hint |
+| `claudeMdRules` skipped "Install dependencies with `pip install …`", so "use uv not pip" proposed no CLAUDE.md cleanup | More rule verbs (install, add, set, start, test, build, …). `remember` now lists memories and CLAUDE.md lines that still mention what the new rule replaces, and suggests `supersedes` |
+| Minor: doctor hint said "backticks" for a backticked rule; `python -m pip install` bypassed `forbid_command "pip install"`; Ukrainian/Russian prompts found nothing; an early weak hit was marked as shown and hidden for the session | The doctor names the unrecognised verb; `python -m X`, `py -m X`, `pip3` normalise to `X`/`pip`; "Never commit `.env`" becomes `forbid_command git add .env`; a short Cyrillic→English glossary of development words, and a hint to call recall with English keywords when nothing matched; a score floor, nothing far below the best hit, weak hits do not count as shown, and term rarity is measured over the whole store |
+
+These fixes are verified by the hook-level tests; they were not re-run in a live `claude` session.
 
 ## Not verified here
 

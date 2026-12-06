@@ -19,7 +19,13 @@ const DECISION_CUES = [
 // "run the tests again" is not a correction; "you did it again" is.
 const CORRECTION_CUES = /\b(i (told|said|asked) you|(you|it|that) (did|broke|happened|changed) (it |that |this )?again|again\?!|how many times|i already said|stop doing|you keep|that'?s wrong|not like that|undo that|why did you)\b/i;
 
-const ONE_OFF = /\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:any |the )?(?:files?|code|anything)\b(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) run (?:any |the )?(?:commands?|anything|tests?)\b(?! (?:in|under|inside|on|against)\b)|\b(?:for now|this time|right now|just this once)\b/gi;
+// Explicit markers of a lasting rule: worth a Stop-hook reminder when nothing was recorded.
+const STRONG_CUES = /\b(always|never|ever|from now on|going forward|from here on|in (this|the) (project|repo|codebase) we|we (decided|agreed|chose)|(i|[A-Z]\w+) and i (decided|agreed|chose)|decided (on|that|to)|agreed (on|that|to)|(our|the) (convention|policy|rule) is|(please|just) remember|remember (this|that|these|them)|until [\w./-]+ (is|gets) (merged|released|done)|leave [\w./*-]+ (alone|untouched|frozen))\b/i;
+const ONE_OFF = /\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:any(?:thing)?(?: other| else)?|the other)\b(?: [a-z]+)?(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:the )?(?:files?|code)\b(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) run (?:any |the )?(?:commands?|anything|tests?)\b(?! (?:in|under|inside|on|against)\b)|\b(?:for now|this time|right now|just this once)\b/gi;
+
+// The user explicitly allows breaking a rule for this one request.
+const EXCEPTION_RE = /\b(just this once|only this once|this one time|(as )?a one[- ]?(time|off) exception|make an exception|as an exception|i know (it|the rule|that|this)\b[^.!?\n]{0,80}\b(but|anyway|still)|ignore (the|that|this) rule|override (the|that|this) rule|i (accept|take) (the|that) risk|i('| a)m allowing it|you (have|got) my (ok|permission))\b/i;
+export const grantsException = (prompt) => EXCEPTION_RE.test(String(prompt || ''));
 
 /** Classify a user prompt. Pure function over the prompt; nothing is stored. */
 export function classifyPrompt(prompt) {
@@ -30,7 +36,12 @@ export function classifyPrompt(prompt) {
   const sentences = p.split(/(?<=[.!?\n])\s+/)
     .filter((s) => !/\?\s*$/.test(s.trim()))
     .map((s) => s.replace(ONE_OFF, ' '));
-  return { decision: sentences.some((s) => DECISION_CUES.some((re) => re.test(s))), correction: CORRECTION_CUES.test(p) };
+  const strong = sentences.some((s) => STRONG_CUES.test(s));
+  // A list of chores ("1. bump deps 2. don't modify the scripts 3. run tests") is a task, not a policy,
+  // unless one of its items says so explicitly.
+  const listy = (p.match(/^\s*(?:[-*+]|\d+[.)])\s+/gm) || []).length >= 3;
+  const decision = listy ? strong : sentences.some((s) => DECISION_CUES.some((re) => re.test(s)));
+  return { decision, strong: decision && strong, correction: CORRECTION_CUES.test(p) };
 }
 
 /** Read the user's recent typed messages from Claude Code's own transcript (read-only, never copied). */
@@ -90,7 +101,7 @@ export function verifyFromUser(texts, quote, statement) {
 // A list item or paragraph is one logical rule even when it wraps over several lines:
 // "6. **Commit** locally.\n   **Never run `git push`** — the user pushes." is a single item.
 const RULE_KEYWORDS = /\b(never|don'?t|do not|must not|always|only|avoid|leave .* alone|no )\b/i;
-const RULE_VERBS = /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format)\b/i;
+const RULE_VERBS = /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format|install|add|set|start|stop|test|lint|build|deploy|create|update|upgrade|pin|store|log|document|ask|review|check|push|merge|release|generate|regenerate|configure|follow|target|require)\b/i;
 const isRule = (t) => RULE_KEYWORDS.test(t) || RULE_VERBS.test(t);
 const plain = (t) => t.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/\s+/g, ' ').trim();
 
@@ -134,6 +145,11 @@ export function predicateFromText(t) {
   if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(run|use|call|execute|invoke)\b/i.test(t)) {
     const cmds = code.filter((c) => /^[a-z][\w.-]*( [\w:./@=-]+){0,3}$/.test(c));
     if (cmds.length) return { kind: 'forbid_command', commands: cmds };
+  }
+  // "Never commit `.env`": staging that path is the checkable step.
+  if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(commit|stage|check in|push)\b/i.test(t)) {
+    const paths = code.filter((c) => /^[\w.@/*-]+$/.test(c) && /[./]/.test(c));
+    if (paths.length) return { kind: 'forbid_command', commands: paths.map((p) => `git add ${p}`) };
   }
   return null;
 }

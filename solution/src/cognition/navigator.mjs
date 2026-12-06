@@ -61,9 +61,12 @@ export const inModelContext = (m) => m.source.role === 'claude_md' && m.source.i
 
 export function rank(doc, query, { minScore = 1.2, limit = 6, exclude = new Set(), includeWritten = false } = {}) {
   const live = doc.memories.filter((m) => isEffective(m) && !exclude.has(m.id) && (includeWritten || !inModelContext(m)));
+  // Term rarity is measured over the whole store, so excluding already-shown memories does not
+  // shift the scores of the rest (it made a relevant hit drop under the floor).
+  const all = doc.memories.filter(isEffective);
   const df = {};
-  for (const m of live) for (const t of new Set(tokenize(`${m.subject} ${m.statement} ${(m.aliases || []).join(' ')}`))) df[t] = (df[t] || 0) + 1;
-  return live.map((m) => ({ m, r: scoreMemory(m, query, df, live.length) }))
+  for (const m of all) for (const t of new Set(tokenize(`${m.subject} ${m.statement} ${(m.aliases || []).join(' ')}`))) df[t] = (df[t] || 0) + 1;
+  return live.map((m) => ({ m, r: scoreMemory(m, query, df, all.length) }))
     .filter((x) => x.r && x.r.score >= minScore)
     .sort((a, b) => b.r.score - a.r.score)
     .slice(0, limit)

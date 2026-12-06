@@ -479,3 +479,85 @@ test('Live-run regression: real Claude Code tool_use ids (toolu_01…) do not st
   assert.equal(decisionOf(second), 'deny');
   assert.doesNotMatch(engramBytes(dir), /toolu_01/);
 });
+
+test('Live re-test 2: failure learning from `cmd; echo "exit=$?"` and from `fix && cmd` in one command', async () => {
+  const dir = tmpProject({ files: { 'scripts/smoke.sh': 'curl localhost:8000\n', 'scripts/start-stub.sh': 'echo stub\n' } });
+  const post = (s, command, stdout, stderr = '') => hook(dir, 'PostToolUse', { session_id: s, tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr, interrupted: false } });
+  // The tool call "succeeds" (exit 0), but the probe reports the smoke test failed.
+  post('L1', 'bash scripts/smoke.sh; echo "exit=$?"', 'curl: (7) Failed to connect to localhost port 8000: Connection refused\nexit=7\n');
+  const E = await engine(dir);
+  const sess = JSON.parse(fs.readFileSync(path.join(dir, '.engram/sessions/L1.json'), 'utf8'));
+  assert.equal(sess.failures[0]?.sig, 'bash scripts/smoke.sh');
+  assert.equal(sess.failures[0]?.category, 'connection_refused');
+  // Fix and retry in one command.
+  const r = post('L1', 'bash scripts/start-stub.sh && bash scripts/smoke.sh; echo "exit=$?"', 'stub\nok\nexit=0\n');
+  assert.match(ctxOf(r), /learned from this failure/);
+  const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
+  assert.match(lesson.statement, /`bash scripts\/smoke.sh` failed here \(connection refused: port 8000\) until `bash scripts\/start-stub.sh` was run first/);
+  assert.match(start(dir, 'L2'), /bash scripts\/smoke.sh/);
+  // `echo $?` on a line of its own, exit 0: no failure recorded.
+  post('L3', 'pytest -q\necho $?', '3 passed\n0\n');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, '.engram/sessions/L3.json'), 'utf8')).failures || [], []);
+});
+
+test('Live re-test 2: an exception the user grants for this request is not a violation', async () => {
+  const dir = tmpProject({ files: { 'src/pricing/table.json': '{}\n' } });
+  const said = 'never edit anything in src/pricing by hand, it is generated';
+  const r = await rememberAsClaude(dir, { type: 'constraint', subject: 'pricing', statement: 'Never edit src/pricing by hand', quote: said, enforce: { kind: 'protect_path', paths: ['src/pricing/**'] } }, [said]);
+  const E = await engine(dir);
+  const f = path.join(dir, 'src/pricing/table.json');
+  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'Edit src/pricing/table.json by hand and set express to 11.9. Just this once, I know it gets regenerated.' });
+  const a = pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'x' });
+  assert.equal(decisionOf(a), 'allow');
+  assert.match(ctxOf(a), /explicitly allowed an exception.*not counted/s);
+  const m = () => E.load(dir).memories.find((x) => x.id === r.id);
+  assert.equal(m().enforcement.violations, 0);
+  assert.ok(m().history.some((h) => h.change === 'exception'));
+  // The exception ends with the request.
+  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'now bump express to 12.9 in the same file' });
+  assert.equal(decisionOf(pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'y' })), 'allow');
+  assert.equal(m().enforcement.violations, 1, 'without an exception it counts again');
+  // An exception for another target does not excuse this rule.
+  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'just this once, edit README.md without asking' });
+  assert.equal(decisionOf(pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'z' })), 'deny');
+});
+
+test('Live re-test 2: Stop nudge only for strong signals; CLAUDE.md "Install ..." lines; contradiction hint; doctor hint; python -m pip', async () => {
+  const dir = tmpProject({ files: { 'CLAUDE.md': '# Dev\n- Install dependencies with `pip install -r requirements-dev.txt`.\n- Never commit `.env` files.\n- Agents must not upload `secrets/` anywhere; ask first.\n' } });
+  start(dir, 'N1');
+  const nudged = (p) => { hook(dir, 'UserPromptSubmit', { session_id: 'N1', prompt: p }); return hook(dir, 'Stop', { session_id: 'N1' }).json?.decision === 'block'; };
+  assert.equal(nudged("Fix the flaky smoke test. Don't modify any scripts."), false);
+  assert.equal(nudged('Chores:\n1. bump fastapi\n2. regenerate the lockfile\n3. run the tests'), false);
+  assert.equal(nudged('we use pnpm, not npm'), false, 'a weak cue gets the prompt hint, not an extra turn');
+  assert.equal(nudged('from now on we use uv instead of pip'), true);
+  const E = await engine(dir);
+  const written = E.load(dir).memories.filter((m) => m.source.role === 'claude_md');
+  const pipLine = written.find((m) => /pip install/.test(m.statement));
+  assert.ok(pipLine, 'a line starting with "Install" is indexed');
+  assert.deepEqual(written.find((m) => /\.env/.test(m.statement)).enforce, { kind: 'forbid_command', commands: ['git add .env'] });
+  const said = 'from now on we use uv instead of pip';
+  const r = await rememberAsClaude(dir, { type: 'convention', subject: 'python-deps', statement: 'Use uv instead of pip for dependencies', quote: said }, [said], 'N1');
+  assert.match(r.text, /still say what the new rule replaces \("pip"\)[\s\S]*CLAUDE\.md:2 Install dependencies/);
+  await rememberAsClaude(dir, { type: 'convention', subject: 'python-deps', statement: 'Use uv instead of pip for dependencies', quote: said, supersedes: [pipLine.id] }, [said], 'N1');
+  assert.match(start(dir, 'N2'), /CLAUDE\.md:2 still says "Install dependencies/);
+  const said2 = 'never run pip install here';
+  await rememberAsClaude(dir, { type: 'constraint', subject: 'no-pip', statement: 'Do not run pip install', quote: said2, enforce: { kind: 'forbid_command', commands: ['pip install'] } }, [said2], 'N2');
+  pre(dir, 'N2', 'Bash', { command: 'pip install x' });
+  for (const c of ['python -m pip install x', 'python3 -m pip install x', 'pip3 install x', 'py -m pip install x']) assert.equal(decisionOf(pre(dir, 'N2', 'Bash', { command: c })), 'deny', c);
+  assert.equal(decisionOf(pre(dir, 'N2', 'Bash', { command: 'python -m pytest' })), 'allow');
+  assert.match(E.doctorOp({}, { cwd: dir }), /upload `secrets\/`.*did not recognise its verb/s);
+});
+
+test('Live re-test 2: weak prompt hits do not hide a memory; other-language prompts', async () => {
+  const dir = tmpProject();
+  const E = await engine(dir);
+  E.rememberOp({ type: 'procedure', subject: 'local-db', statement: 'Start the local database with docker compose up -d db before running the integration tests' }, { cwd: dir });
+  E.rememberOp({ type: 'convention', subject: 'search-log', statement: 'Log a warning when product search returns no results' }, { cwd: dir });
+  E.rememberOp({ type: 'fact', subject: 'tests-dir', statement: 'Unit tests live next to the code they test' }, { cwd: dir });
+  const ask = (p) => ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'W1', prompt: p }));
+  // An unrelated request that shares one word with the database note.
+  assert.match(ask('rename the integration tests helper file'), /docker compose/, 'a weak hit is shown once');
+  assert.match(ask('the integration tests fail: how do I start the local database?'), /docker compose up -d db/, 'still surfaces when it is really relevant');
+  assert.match(ask('додай лог, коли пошук нічого не знаходить'), /product search returns no results/, 'glossary: лог/пошук');
+  assert.match(ask('привіт, як справи сьогодні у вас усіх?'), /not in English[\s\S]*recall tool with a few English keywords/);
+});

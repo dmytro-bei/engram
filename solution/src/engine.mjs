@@ -6,14 +6,14 @@ import path from 'node:path';
 import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, safeWriteText, SecretRejected, withLock } from './core/store.mjs';
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
 import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
-import { readJson, nowIso, clip, normalizeStatement, relToRoot } from './core/util.mjs';
+import { readJson, nowIso, clip, normalizeStatement, relToRoot, extractPaths, matchesAny } from './core/util.mjs';
 import { remember as libRemember, settleProvenance, forget as libForget, similarity } from './cognition/librarian.mjs';
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel } from './cognition/guardian.mjs';
-import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText } from './cognition/observer.mjs';
+import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, grantsException } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
-import { signature, runsCommand } from './core/shell.mjs';
+import { signature, runsCommand, exitProbe } from './core/shell.mjs';
 import { buildTwin, twinLine } from './core/twin.mjs';
 
 export const REMEMBER_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__remember$/;
@@ -277,6 +277,22 @@ function markUsed(root, ids) {
   try { transact(root, (d) => { for (const m of d.memories) if (ids.includes(m.id)) { m.usage++; m.lastUsedAt = nowIso(); } }); } catch { /* best effort */ }
 }
 
+function exceptedRules(doc, prompt) {
+  if (!grantsException(prompt)) return [];
+  const p = prompt.replace(/\\/g, '/');
+  const mentioned = extractPaths(p);
+  return doc.memories.filter((m) => isEffective(m) && m.enforce).filter((m) => {
+    const e = m.enforce;
+    if (p.includes(m.id)) return true;
+    if (e.paths?.length) {
+      if (mentioned.some((x) => matchesAny(x, e.paths) || matchesAny(`${x.replace(/\/$/, '')}/x`, e.paths))) return true;
+      if (e.paths.some((g) => { const base = g.replace(/\/?\*.*$/, '').replace(/\/$/, ''); return base.length > 2 && p.includes(base); })) return true;
+    }
+    const cmds = [...(e.commands || []), ...(e.command ? [e.command] : [])];
+    return cmds.some((c) => c && p.toLowerCase().includes(c.toLowerCase()));
+  }).map((m) => m.id);
+}
+
 export function userPrompt(input) {
   const root = projectRoot(input.cwd);
   loadKnownValues(root);
@@ -285,18 +301,35 @@ export function userPrompt(input) {
   const prompt = String(input.prompt || '');
   const cls = classifyPrompt(prompt);
   sess.flagged = cls.decision || cls.correction;
+  sess.strongDecision = !!(cls.strong || cls.correction);
+  // A one-off exception the user grants in this request ("just this once, edit src/pricing/x")
+  // is not a violation. It names the rule's target; it ends with the next prompt.
+  sess.exceptionFor = exceptedRules(doc, prompt);
   sess.rememberedThisTurn = false;
   sess.stopNudged = false;
   const out = [];
   for (const c of changes.filter((x) => x.change !== 'active')) out.push(`ENGRAM: [${c.id}] is now ${c.change.replace('_', ' ')} — "${clip(c.m.statement, 100)}" (${clip(c.why, 120)}).`);
-  const hits = rank(doc, buildQuery({ text: prompt }), { exclude: new Set(sess.injected || []), limit: 5 });
+  // Precision over recall: a floor, and nothing far below the best match. A weak hit is shown once
+  // but does not count as "shown" for the session, so it can come back when a request really is about it.
+  const STRONG = 3;
+  const weakSeen = new Set(sess.weakShown || []);
+  let hits = rank(doc, buildQuery({ text: prompt }), { exclude: new Set(sess.injected || []), limit: 8, minScore: 1.3 });
+  const top = hits[0]?.score || 0;
+  hits = hits.filter((h) => h.score >= top * 0.45 && (h.score >= STRONG || !weakSeen.has(h.m.id))).slice(0, 4);
   let shownIds = [];
   if (hits.length) {
     out.push('ENGRAM memories relevant to this request:');
     const r = renderList(hits, Math.floor((doc.config.contextBudgetChars || 4000) * 0.5));
     out.push(...r);
     shownIds = r.ids;
-    sess.injected = [...new Set([...(sess.injected || []), ...r.ids])];
+    const strongIds = hits.filter((h) => h.score >= STRONG && r.ids.includes(h.m.id)).map((h) => h.m.id);
+    sess.injected = [...new Set([...(sess.injected || []), ...strongIds])];
+    sess.weakShown = [...new Set([...(sess.weakShown || []), ...r.ids.filter((id) => !strongIds.includes(id))])].slice(-50);
+  }
+  const letters = prompt.match(/\p{L}/gu) || [];
+  const cyr = letters.filter((ch) => /[Ѐ-ӿ]/.test(ch)).length;
+  if (!hits.length && letters.length >= 12 && cyr / letters.length > 0.5 && doc.memories.some(isEffective)) {
+    out.push('ENGRAM: this request is not in English, and project memory is mostly written in English, so nothing matched it automatically. If the task may depend on project rules or decisions, call the engram recall tool with a few English keywords for it.');
   }
   if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
   else if (cls.decision) out.push('ENGRAM: this message may set a lasting decision, rule or preference. If so, record it with the remember tool (reason, scope, end condition, quote) before or while doing the task; if it is a one-off instruction, ignore this.');
@@ -333,6 +366,22 @@ export function preTool(input) {
   const a = res.action;
   const episode = { tool, paths: a.paths.slice(0, 3), sig: a.command ? signature(a.command) : null, at: nowIso() };
   if (scanValue(episode).ok === false) { episode.sig = null; }
+  // Rules the user excused for this request: allowed, not counted, noted in history.
+  const exc = new Set(sess.exceptionFor || []);
+  const excused = [...res.denies, ...res.warns].filter((x) => exc.has(x.m.id));
+  const excuseNote = [];
+  if (excused.length) {
+    res.denies = res.denies.filter((x) => !exc.has(x.m.id));
+    res.warns = res.warns.filter((x) => !exc.has(x.m.id));
+    res.decision = res.denies.length ? 'deny' : res.warns.length ? 'warn' : 'allow';
+    const evKey = eventKey(`exc:${input.tool_use_id || `${tool}:${episode.paths.join(',')}:${episode.sig}`}`);
+    transact(root, (d) => {
+      if (d.seenEvents.includes(evKey)) return;
+      d.seenEvents.push(evKey);
+      for (const m of d.memories) if (excused.some((x) => x.m.id === m.id)) m.history.push({ rev: m.rev, at: nowIso(), change: 'exception', note: `user allowed it once: ${tool} ${episode.paths[0] || episode.sig || ''}`.trim() });
+    });
+    excuseNote.push(`ENGRAM: the user explicitly allowed an exception for this request, so this action is not counted as breaking ${excused.map((x) => `[${x.m.id}] "${clip(x.m.statement, 80)}"`).join(', ')}. The rule still applies after this request.`);
+  }
   if (res.decision === 'deny') {
     out.deny = denyMessage(res.denies);
     const ids = res.denies.map((x) => x.m.id);
@@ -348,7 +397,7 @@ export function preTool(input) {
     });
     return out;
   }
-  const ctx = [];
+  const ctx = [...excuseNote];
   if (res.warns.length) {
     ctx.push(warnMessage(res.warns));
     const ids = res.warns.map((x) => x.m.id);
@@ -417,9 +466,18 @@ export function postTool(input) {
     return out;
   }
   if (tool === 'Bash') {
-    const cmd = String(input.tool_input?.command || '');
+    let cmd = String(input.tool_input?.command || '');
     const failed = responseFailed(input.tool_response);
     if (failed) return failure({ ...input, error: failed });
+    // `cmd; echo "exit=$?"`: the tool call succeeded, but the command it reports on did not.
+    const resp = input.tool_response;
+    const stdout = typeof resp === 'string' ? resp : `${resp?.stdout ?? ''}`;
+    const probe = exitProbe(cmd, stdout);
+    if (probe && probe.code !== 0) {
+      const err = typeof resp === 'string' ? resp : `${resp?.stderr ?? ''}\n${resp?.stdout ?? ''}`;
+      return failure({ ...input, tool_input: { ...input.tool_input, command: probe.command }, error: err });
+    }
+    if (probe) cmd = probe.command;
     onSuccess(sess, { kind: 'bash', command: cmd });
     const cand = resolveEpisode(sess, cmd);
     saveSession(root, sess);
@@ -460,13 +518,15 @@ export function failure(input) {
 export function stop(input) {
   const root = projectRoot(input.cwd);
   const sess = loadSession(root, input.session_id);
-  if (!sess.flagged || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active) return { root };
+  // Only a strong signal ("from now on", "never", "we decided", a correction) is worth an extra turn;
+  // weaker cues already got a hint with the prompt. An unneeded nudge costs the user an extra reply.
+  if (!sess.flagged || !sess.strongDecision || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active) return { root };
   sess.stopNudged = true;
   saveSession(root, sess);
   return {
     root,
     block: 'ENGRAM: the user\'s last message looked like it set a lasting decision, rule or preference, and nothing was recorded. '
-      + 'If it is one, call the engram remember tool now (statement, reason, type, scope, expires, quote). If it was a one-off instruction, just finish your reply.',
+      + 'If it is one, call the engram remember tool now (statement, reason, type, scope, expires, quote). If it was a one-off instruction, end your turn now without another message.',
   };
 }
 
@@ -478,6 +538,19 @@ function firstBreakIsDamage(m, quote) {
   if (e.kind === 'forbid_command' && e.commands.some((c) => DANGEROUS_CMD.test(c.trim()))) return true;
   if (e.kind === 'protect_path' && e.mode && e.mode !== 'write') return true; // reading data cannot be undone
   return /\b(never|block|forbid(den)?|must not|under no circumstances)\b/i.test(String(quote || ''));
+}
+
+/** "Use uv, not pip" / "instead of pip": active memories and written lines that still use the replaced tool. */
+function contradicted(doc, m, quote) {
+  const text = `${m.statement} ${quote || ''}`;
+  const hit = /\b(?:not|instead of|rather than|over|no longer|never|don'?t use|stop using)\s+`?([A-Za-z][\w.+-]{1,30})`?/i.exec(text);
+  const word = hit?.[1]?.toLowerCase();
+  if (!word || ['the', 'a', 'an', 'to', 'be', 'by', 'in', 'on', 'it', 'this', 'that', 'edit', 'run', 'use', 'commit', 'push'].includes(word)) return [];
+  const re = new RegExp(`(^|[^\\w-])${word.replace(/[.+]/g, '\\$&')}([^\\w-]|$)`, 'i');
+  const out = doc.memories.filter((x) => x.id !== m.id && isEffective(x) && re.test(x.statement)
+    && !new RegExp(`\\b(not|instead of|rather than|no longer|never)\\s+\`?${word.replace(/[.+]/g, '\\$&')}`, 'i').test(x.statement)).slice(0, 5);
+  out.word = `"${word}"`;
+  return out;
 }
 
 export function rememberOp(args, { cwd } = {}) {
@@ -511,6 +584,8 @@ export function rememberOp(args, { cwd } = {}) {
   const lines = [`id: ${m.id}`, `${r.action}: ${renderMemory(m)}`];
   if (r.alreadyMet) lines.push(`This end condition is already met (${clip(r.alreadyMet, 140)}), so the rule was stored as expired and will not be applied. Tell the user; if they meant a different condition, call remember again with it.`);
   if (r.superseded.length) lines.push(`Replaced (no longer applies): ${r.superseded.join(', ')}`);
+  const contra = isEffective(m) ? contradicted(doc, m, args.quote) : [];
+  if (contra.length) lines.push(`These still say what the new rule replaces (${contra.word}). If it replaces them, call remember again with supersedes:[ids] — for a CLAUDE.md/AGENTS.md line, ENGRAM will then propose editing that line:`, ...contra.map((x) => `- [${x.id}]${x.source.role === 'claude_md' ? ` ${x.source.by}` : ''} ${clip(x.statement, 120)}`));
   if (r.related.length) lines.push('Related memories (if the new one replaces any, call remember again with supersedes:[id]):', ...r.related.map((x) => `- [${x.id}] ${x.statement}`));
   if (m.enforce) {
     const now = m.enforcement.requested === 'block';
@@ -722,7 +797,13 @@ export function doctorOp({ fix = false } = {}, { cwd } = {}) {
   // Written prohibitions ENGRAM cannot check: it can show them, never block them. A verb map
   // for unquoted commands ("never push") would guess; the user can add an exact predicate.
   const unchecked = live.filter((m) => m.source.role === 'claude_md' && !m.enforce && /\b(never|don'?t|do not|must not|forbidden|no longer allowed)\b/i.test(m.statement));
-  for (const m of unchecked.slice(0, 8)) issues.push(`[${m.id}] ${m.source.by} is a written prohibition with no checkable predicate, so it can never block: "${clip(m.statement, 90)}". Add one with /engram:policy (protect_path, forbid_command, ...) or put the command/path in backticks in the file.`);
+  for (const m of unchecked.slice(0, 8)) {
+    const quoted = /`[^`]+`/.test(m.statement);
+    const hint = quoted
+      ? 'ENGRAM did not recognise its verb (it understands edit/write/delete, read/open, run/use, commit): add the predicate with /engram:policy'
+      : 'put the command or path in backticks in the file, or add a predicate with /engram:policy';
+    issues.push(`[${m.id}] ${m.source.by} is a written prohibition with no checkable predicate, so it can never block: "${clip(m.statement, 90)}". To make it checkable, ${hint}.`);
+  }
   if (unchecked.length > 8) issues.push(`…and ${unchecked.length - 8} more written prohibitions without a predicate`);
   const ctxSize = live.filter((m) => !m.scope.paths.length && !inModelContext(m)).reduce((n, m) => n + renderMemory(m).length, 0);
   if (ctxSize > (doc.config.contextBudgetChars || 4000)) issues.push(`project-wide memories need ${ctxSize} chars, over the ${doc.config.contextBudgetChars} budget — scope some to paths or retire unused ones`);

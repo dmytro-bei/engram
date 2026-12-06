@@ -83,14 +83,18 @@ export function onSuccess(session, action) {
  * project-specific and something was done in between, return a lesson candidate.
  */
 export function resolveEpisode(session, command) {
-  const sig = signature(command);
-  if (!sig) return null;
-  const ep = (session.failures || []).find((f) => f.sig === sig || runsCommand(command, f.sig));
+  if (!signature(command)) return null;
+  // The command that failed earlier may be any part of this one: "bash start-stub.sh && bash smoke.sh".
+  const ep = (session.failures || []).find((f) => f.sig === signature(command) || runsCommand(command, f.sig));
   if (!ep) return null;
+  const sig = ep.sig;
   session.failures = session.failures.filter((f) => f !== ep);
-  const between = (session.actions || []).filter((a) => a.seq > ep.seq && a.sig !== sig);
-  // The fix may also be part of the succeeding command itself: "docker compose up -d && npm test".
-  const inline = command.includes('&&') ? command.split('&&').map((s) => s.trim()).filter((s) => s && signature(s) !== sig && !isReadOnly(s)) : [];
+  const between = (session.actions || []).filter((a) => a.seq > ep.seq && a.sig !== sig && !(a.kind === 'bash' && runsCommand(a.cmd, sig)));
+  // The fix may also be part of the succeeding command itself: "docker compose up -d && npm test",
+  // "./scripts/start-stub.sh; pytest". Only the parts before the command that had failed count.
+  const parts = command.split(/&&|;|\n/).map((s) => s.trim()).filter(Boolean);
+  const at = parts.findIndex((s) => runsCommand(s, sig));
+  const inline = parts.slice(0, at < 0 ? parts.length : at).filter((s) => signature(s) && signature(s) !== sig && !isReadOnly(s));
   const fixCmds = [...new Set([...between.filter((a) => a.kind === 'bash').map((a) => a.cmd), ...inline])].slice(-3);
   const fixFiles = [...new Set(between.filter((a) => a.kind === 'edit').map((a) => a.path))];
   const configFiles = fixFiles.filter((p) => CONFIG_FILE.test(p));

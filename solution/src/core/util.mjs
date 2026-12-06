@@ -101,11 +101,28 @@ export function tokenize(text, { keepStop = false } = {}) {
 const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', ґ: 'g', д: 'd', е: 'e', є: 'ie', ё: 'e', ж: 'zh', з: 'z', и: 'i', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n',
   о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'iu', я: 'ia', "'": '' };
 const CYR_STOP = new Set(['це', 'що', 'як', 'для', 'та', 'або', 'але', 'не', 'на', 'по', 'до', 'від', 'ми', 'ти', 'він', 'вона', 'вони', 'мені', 'треба', 'будь', 'ласка', 'это', 'что', 'как', 'для', 'или', 'но', 'мы', 'ты', 'он', 'она', 'они', 'мне', 'надо', 'пожалуйста', 'чтобы', 'щоб']);
+// A small Ukrainian/Russian → English glossary of common development words, matched by word start,
+// so "запусти базу" can meet "start the database". Deliberately short; aliases cover the rest.
+const GLOSSARY = [
+  ['баз', 'database'], ['бд', 'database'], ['тест', 'test'], ['лог', 'log'], ['пошук', 'search'], ['поиск', 'search'],
+  ['деплой', 'deploy'], ['розгорт', 'deploy'], ['гілк', 'branch'], ['ветк', 'branch'], ['міграц', 'migration'], ['миграц', 'migration'],
+  ['запуск', 'start'], ['запуст', 'start'], ['стартуй', 'start'], ['встанов', 'install'], ['установ', 'install'], ['залежн', 'dependency'],
+  ['зависим', 'dependency'], ['скрипт', 'script'], ['конфіг', 'config'], ['конфиг', 'config'], ['налашт', 'config'], ['настро', 'config'],
+  ['помилк', 'error'], ['ошибк', 'error'], ['файл', 'file'], ['папк', 'folder'], ['сервер', 'server'], ['порт', 'port'],
+  ['коміт', 'commit'], ['коммит', 'commit'], ['пуш', 'push'], ['запуш', 'push'], ['реліз', 'release'], ['релиз', 'release'],
+  ['збірк', 'build'], ['сборк', 'build'], ['зібра', 'build'], ['собер', 'build'], ['цін', 'price'], ['цен', 'price'], ['замовл', 'order'],
+  ['заказ', 'order'], ['оплат', 'payment'], ['платіж', 'payment'], ['платеж', 'payment'], ['повернен', 'refund'], ['возврат', 'refund'],
+  ['користувач', 'user'], ['пользоват', 'user'], ['локальн', 'local'], ['середовищ', 'environment'], ['окружен', 'environment'],
+  ['змінн', 'variable'], ['переменн', 'variable'], ['доступ', 'access'], ['дан', 'data'], ['клієнт', 'customer'], ['клиент', 'customer'],
+  ['редагу', 'edit'], ['редактир', 'edit'], ['змін', 'change'], ['измен', 'change'], ['видал', 'delete'], ['удал', 'delete'],
+  ['документац', 'docs'], ['схем', 'schema'], ['таблиц', 'table'], ['запит', 'query'], ['запрос', 'request'], ['черг', 'queue'], ['очеред', 'queue'],
+];
 function cyrillicForms(w) {
   if (CYR_STOP.has(w)) return [];
   const forms = [w.length > 5 ? w.slice(0, 5) : w];
   const lat = [...w].map((ch) => CYR[ch] ?? ch).join('');
   if (/^[a-z0-9]+$/.test(lat) && lat.length >= 3) forms.push(stem(lat));
+  for (const [pre, en] of GLOSSARY) if (w.startsWith(pre) && (pre.length >= 4 || w.length <= pre.length + 4)) { forms.push(stem(en)); break; }
   return forms;
 }
 

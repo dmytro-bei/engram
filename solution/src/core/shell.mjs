@@ -111,6 +111,13 @@ export function strip(seg) {
   let out = seg.slice(i);
   if (out[0]) out[0] = out[0].replace(/^.*[\\/]/, ''); // /usr/bin/rm -> rm, C:\...\git.exe -> git.exe
   if (/^git(\.exe)?$/i.test(out[0] || '')) { out[0] = 'git'; out = stripGitGlobals(out); }
+  // `python -m pip install x`, `python3 -m pytest`, `py -m pip`: the module is the command.
+  if (/^(python[0-9.]*|py)(\.exe)?$/i.test(out[0] || '')) {
+    let i = 1;
+    while (i < out.length && /^-[A-Za-z]+$/.test(out[i]) && out[i] !== '-m') i++;
+    if (out[i] === '-m' && out[i + 1]) out = out.slice(i + 1);
+  }
+  if (out[0]) out[0] = out[0].replace(/^(pip|pytest|python)[0-9.]+$/i, '$1'); // pip3 -> pip
   return out;
 }
 
@@ -164,6 +171,29 @@ export function readTargets(cmd) {
     for (const a of args) if (a && !a.startsWith('$')) out.add(a);
   }
   return [...out];
+}
+
+/**
+ * Models often run `cmd; echo "exit=$?"` so the tool call itself succeeds. Returns
+ * {command, code} with the command before the probe and the exit code it printed
+ * (read from stdout), or null when there is no such probe or no code was printed.
+ */
+export function exitProbe(cmd, stdout) {
+  const s = String(cmd || '').trimEnd();
+  const m = /^([\s\S]*?)\s*(?:;|\n)\s*(?:echo|printf)\s+(?:-[a-z]+\s+)?(["']?)([^;\n]*?)\$\?([^;\n]*)$/.exec(s);
+  if (!m || !m[1].trim()) return null;
+  const prefix = m[3].replace(/^["']|["']$/g, '').replace(/\\n/g, '');
+  const out = String(stdout || '');
+  let code = null;
+  if (prefix.trim()) {
+    const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const all = [...out.matchAll(new RegExp(`${esc}\\s*(\\d{1,3})\\b`, 'g'))];
+    if (all.length) code = Number(all[all.length - 1][1]);
+  } else {
+    const last = out.trim().split(/\r?\n/).pop() || '';
+    if (/^\d{1,3}$/.test(last.trim())) code = Number(last.trim());
+  }
+  return code == null ? null : { command: m[1].trim(), code };
 }
 
 /** Directories the command cd's into (relative targets may be relative to these). */
