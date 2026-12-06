@@ -1,7 +1,7 @@
 // Learner (Project Immune System): turns failure -> fix -> success episodes into lessons.
 // Raw command output is never stored: only a failure category and a short, sanitized
 // detail (a port number, a module or command name) survive classification.
-import { signature, isReadOnly, runsCommand } from '../core/shell.mjs';
+import { signature, isReadOnly, runsCommand, parse } from '../core/shell.mjs';
 import { scanString } from '../security/firewall.mjs';
 import { buildRecord, isEffective } from '../core/schema.mjs';
 import { nowIso, slug, clip } from '../core/util.mjs';
@@ -83,28 +83,29 @@ export function onSuccess(session, action) {
  * project-specific and something was done in between, return a lesson candidate.
  */
 export function resolveEpisode(session, command) {
-  if (!signature(command)) return null;
+  if (!signature(command) || !parse(command).reliableExit) return null;
   // The command that failed earlier may be any part of this one: "bash start-stub.sh && bash smoke.sh".
   const ep = (session.failures || []).find((f) => f.sig === signature(command) || runsCommand(command, f.sig));
   if (!ep) return null;
   const sig = ep.sig;
   session.failures = session.failures.filter((f) => f !== ep);
+  if (!LEARNABLE.has(ep.category)) return null;
   const between = (session.actions || []).filter((a) => a.seq > ep.seq && a.sig !== sig && !(a.kind === 'bash' && runsCommand(a.cmd, sig)));
   // The fix may also be part of the succeeding command itself: "docker compose up -d && npm test",
   // "./scripts/start-stub.sh; pytest". Only the parts before the command that had failed count.
   const parts = command.split(/&&|;|\n/).map((s) => s.trim()).filter(Boolean);
   const at = parts.findIndex((s) => runsCommand(s, sig));
   const inline = parts.slice(0, at < 0 ? parts.length : at).filter((s) => signature(s) && signature(s) !== sig && !isReadOnly(s));
-  const fixCmds = [...new Set([...between.filter((a) => a.kind === 'bash').map((a) => a.cmd), ...inline])].slice(-3);
+  const fixCmds = [...new Set([...between.filter((a) => a.kind === 'bash').map((a) => a.cmd), ...inline])]
+    .filter((cmd) => parse(cmd).reliableExit && !isReadOnly(cmd)).slice(-3);
   const fixFiles = [...new Set(between.filter((a) => a.kind === 'edit').map((a) => a.path))];
   const configFiles = fixFiles.filter((p) => CONFIG_FILE.test(p));
-  if (!LEARNABLE.has(ep.category) && !fixCmds.length && !configFiles.length) return null; // ordinary code fixing
   if (!fixCmds.length && !configFiles.length) return null; // no evidence of what fixed it
   const steps = [...fixCmds.map((c) => `\`${c}\``), ...configFiles.map((p) => `a change to ${p}`)];
-  const statement = `\`${sig}\` failed here (${describe(ep)}) until ${steps.join(' then ')}${fixCmds.length ? ' was run first' : ' was made'}. Do that before running \`${sig}\`.`;
+  const statement = `\`${sig}\` failed here (${describe(ep)}) and later succeeded after ${steps.join(' then ')}. If the failure recurs, check whether those steps apply.`;
   if (scanString(statement)) return null;
   return {
-    type: 'lesson', subject: `cmd ${sig}`, statement, reason: `Learned from a failure in this project: ${describe(ep)}, fixed and then verified by a successful run.`,
+    type: 'lesson', subject: `cmd ${sig}`, statement, reason: `Observed a failed run and a successful retry after a plausible corrective action: ${describe(ep)}.`,
     trigger: { command: sig }, confidence: 'medium', scope: { keywords: sig.split(' ').slice(0, 2) },
     fix: fixCmds, category: ep.category,
   };

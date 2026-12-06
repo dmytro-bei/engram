@@ -12,7 +12,8 @@ export function parse(cmd) {
   const redirects = [];
   const subs = [];
   let cur = [], word = '', inWord = false, q = null;
-  const s = String(cmd || '');
+  const s = String(cmd || '').trim();
+  let reliableExit = true;
   const pushWord = () => { if (inWord) { cur.push(word); word = ''; inWord = false; } };
   const endSeg = () => { pushWord(); if (cur.length) segments.push(cur); cur = []; };
   for (let i = 0; i < s.length; i++) {
@@ -30,6 +31,8 @@ export function parse(cmd) {
     if (c === '#' && !inWord) { while (i < s.length && s[i] !== '\n') i++; endSeg(); continue; }
     if (c === ';' || c === '\n' || c === '|' || c === '&' || c === '(' || c === ')' || c === '{' && !inWord || c === '}' && !inWord) {
       if (c === '&' && s[i + 1] === '>') { pushWord(); i++; if (s[i + 1] === '>') i++; const t = readTarget(s, i + 1); redirects.push(t.word); i = t.end; continue; }
+      if (c === '&' && s[i + 1] === '&') i++;
+      else if (c !== ';' || i < s.length - 1) reliableExit = false;
       endSeg(); continue;
     }
     if (c === '>') {
@@ -44,13 +47,13 @@ export function parse(cmd) {
     word += c; inWord = true;
   }
   endSeg();
-  for (const sub of subs) { const p = parse(sub); segments.push(...p.segments); redirects.push(...p.redirects); }
+  for (const sub of subs) { const p = parse(sub); segments.push(...p.segments); redirects.push(...p.redirects); reliableExit = false; }
   // bash -c "..." / sh -lc '...' / powershell -Command "..." / pwsh -c ... / cmd /c ...
   for (const seg of [...segments]) {
     const inner = innerScript(strip(seg));
-    if (inner) { const p = parse(inner); segments.push(...p.segments); redirects.push(...p.redirects); }
+    if (inner) { const p = parse(inner); segments.push(...p.segments); redirects.push(...p.redirects); reliableExit &&= p.reliableExit; }
   }
-  return { segments, redirects: redirects.filter((r) => r && r !== '/dev/null' && !/^&?\d$/.test(r)) };
+  return { segments, redirects: redirects.filter((r) => r && r !== '/dev/null' && !/^&?\d$/.test(r)), reliableExit };
 }
 
 /** The script a shell-launching segment runs, or null. */

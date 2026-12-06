@@ -51,6 +51,7 @@ const TOOLS = [
       },
     },
   },
+  { name: 'exception', description: 'Allow ONE action against an enforced rule because the user explicitly allowed it once in their latest message (any language). Call it before the action. ENGRAM checks that quote is in that message and that path/command is exactly what the rule protects; the grant covers the next matching action only and is logged in the rule history. Never call it on your own initiative.', inputSchema: { type: 'object', required: ['id', 'quote'], properties: { id: str('Rule id, e.g. mem_1a2b3c4d'), path: str('The exact file the user allowed (path rules)'), command: str('The exact command line the user allowed (command rules)'), quote: str("The user's exact words that allow it, copied from their latest message") } } },
   { name: 'recall', description: 'Search project memory. Empty query lists everything active.', inputSchema: { type: 'object', properties: { query: str('What to look for'), path: str('A file or folder to see what applies there'), all: { type: 'boolean' } } } },
   { name: 'forget', description: 'Permanently delete a memory (and every copy and reference). Only when the user asks.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id') } } },
   { name: 'retire', description: 'Stop applying a memory but keep it in history.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), reason: str('Why') } } },
@@ -71,6 +72,7 @@ function call(name, args) {
   const ctx = { cwd: process.env.CLAUDE_PROJECT_DIR || process.cwd() };
   switch (name) {
     case 'remember': return E.rememberOp(args, ctx).text;
+    case 'exception': return E.exceptionOp(args, ctx);
     case 'recall': return E.recallOp(args, ctx);
     case 'forget': return E.forgetOp(args, ctx);
     case 'retire': return E.retireOp(args, ctx);

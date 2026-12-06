@@ -2,7 +2,7 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
-## Deterministic automated tests: 50 / 50 pass (incl. regression checks from the sandbox run and the field test)
+## Deterministic automated tests: 56 / 56 pass (incl. regression checks from the sandbox run and the field test)
 
 | Test | What it proves |
 |---|---|
@@ -28,7 +28,7 @@ Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 | S11 interruption | Stale lock + temp file + truncated JSON → memories still available (backup) |
 | S11b concurrency | 4 processes × 5 writes → 20 records, none lost |
 | S12 clean environment | No git, no prior state: works, `.engram/.gitignore` created |
-| Field test leftovers (P4, P10, P13, P14, P15) | doctor lists a written prohibition with no predicate; Ukrainian prompt finds a memory through `aliases`, recall finds "постгрес" → Postgres; `type: rule`/`Guideline` accepted as constraint/convention; a Markdown KB with one script is "mostly documentation"; import of auto-memory files: 3 new, 1 duplicate merged, 1 without frontmatter skipped, 1 secret refused and absent from `.engram/` |
+| Field test leftovers (P4, P10, P13, P14, P15) | doctor lists a written prohibition with no predicate; a prompt in another language finds a memory through `aliases`, recall finds "постгрес" → Postgres; `type: rule`/`Guideline` accepted as constraint/convention; a Markdown KB with one script is "mostly documentation"; import of auto-memory files: 3 new, 1 duplicate merged, 1 without frontmatter skipped, 1 secret refused and absent from `.engram/` |
 | Extensions ×2 | Repeated failures → lesson; decay retires an old inference but never an explicit rule; doctor flags npm vs pnpm lockfile; file evidence goes stale; replay shows a rule changes the outcome; doctor duplicate lines; graph; history; explain path |
 | Unit ×17 | Field-test additions: forbid_command bypass table (git global options, refspecs, powershell/pwsh/cmd/`sh -lc` wrappers; 22 rows), Git Bash/Cygwin/WSL path mapping, wrapped list items and emphasis in CLAUDE.md, benign-docs corpus with 0 false positives plus 11 real-shaped secrets still refused. Earlier: | Firewall formats, no false positives on ordinary text, `.env` values, field-only reports; shell parsing; globs; schema allowlist; librarian merge/supersede/substitution; authority; observer; learner; guardian; navigator |
 
@@ -124,7 +124,7 @@ The user re-ran 508ed0b in real Claude Code (Opus, six headless sessions on a cl
 | A "just this once" exception the user granted was counted as a violation, so the next attempt was blocked | When the prompt grants an exception ("just this once", "make an exception", "I know the rule … but", "ignore the rule", …) and names the rule's path, command or id, matching actions in that request are allowed, logged as `exception` in the rule's history, and not counted. The next request is checked normally; an exception naming another target excuses nothing |
 | The Stop-hook nudge still added a closing message after "Don't modify any scripts" and after a list of chores | The nudge needs a strong cue (always/never/from now on/we decided/remember …); one-off instructions are removed first, and a list of 3+ items is a task unless an item says so. Weak cues still get the prompt hint |
 | `claudeMdRules` skipped "Install dependencies with `pip install …`", so "use uv not pip" proposed no CLAUDE.md cleanup | More rule verbs (install, add, set, start, test, build, …). `remember` now lists memories and CLAUDE.md lines that still mention what the new rule replaces, and suggests `supersedes` |
-| Minor: doctor hint said "backticks" for a backticked rule; `python -m pip install` bypassed `forbid_command "pip install"`; Ukrainian/Russian prompts found nothing; an early weak hit was marked as shown and hidden for the session | The doctor names the unrecognised verb; `python -m X`, `py -m X`, `pip3` normalise to `X`/`pip`; "Never commit `.env`" becomes `forbid_command git add .env`; a short Cyrillic→English glossary of development words, and a hint to call recall with English keywords when nothing matched; a score floor, nothing far below the best hit, weak hits do not count as shown, and term rarity is measured over the whole store |
+| Minor: doctor hint said "backticks" for a backticked rule; `python -m pip install` bypassed `forbid_command "pip install"`; Prompts in other languages found nothing; an early weak hit was marked as shown and hidden for the session | The doctor names the unrecognised verb; `python -m X`, `py -m X`, `pip3` normalise to `X`/`pip`; "Never commit `.env`" becomes `forbid_command git add .env`; a short Cyrillic→English glossary of development words, and a hint to call recall with English keywords when nothing matched; a score floor, nothing far below the best hit, weak hits do not count as shown, and term rarity is measured over the whole store |
 
 These fixes are verified by the hook-level tests; they were not re-run in a live `claude` session.
 
@@ -135,7 +135,7 @@ The user re-ran 9b8f3d6 the same way. These were confirmed live:
 - an English "just this once" exception (allowed, logged, not counted)
 - the CLAUDE.md cleanup proposal for the pip line
 - no extra Stop-hook message in six sessions
-- a Ukrainian prompt answered with the uv rule
+- a prompt in another language answered with the uv rule
 
 In the user's harness, Cyrillic prompts matched 3/4 (was 0/4).
 
@@ -144,10 +144,24 @@ New problems, fixed with regression tests (`Live re-test 3: …`):
 | Problem seen live | Fix |
 |---|---|
 | "Install dependencies with uv …, not plain pip" (with a `forbid_command pip install`) was merged as a near duplicate into the CLAUDE.md record "Install dependencies with `pip install …`": the record kept the old text and got the new predicate | A near duplicate that says the opposite (one side negated, or the new one names what it replaces: "not X", "instead of X", "no longer X", where X is in the old statement) replaces the old record instead, which also triggers the CLAUDE.md edit proposal. A merge never attaches a predicate to a record whose statement differs |
-| Exceptions were English-only: "але лише цього разу додай … app/scanner/consent.py" was counted as a violation | Ukrainian and Russian cues: "лише/тільки цього разу", "цей раз можна", "один раз можна/можно", "только в этот раз", "как исключение", "я знаю …, але/но …" |
+| Exceptions were English-only: "але лише цього разу додай … app/scanner/consent.py" was counted as a violation | Additional exception cues: "лише/тільки цього разу", "цей раз можна", "один раз можна/можно", "только в этот раз", "как исключение", "я знаю …, але/но …" |
 | Claude skipped a `forbid_command` because it assumed substring matching | The `remember` tool schema now says a command matches by leading words of each command in the line (`python -m pip` counts as `pip`), so `pip install` does not match `uv pip install` |
 
 Not re-run live: these three fixes; `python -m pip` normalisation and a hook-level deny were not exercised in re-test 3 either. In re-test 3 the model obeyed the freeze both times on its own.
+
+## Pre-release QA fixes (2026-12-06)
+
+A QA pass on ecdc780 plus the working tree (Windows and Linux in Docker; `./check` clean, 53/53 tests; an independent hook harness 23/25) found the items below. Each now has a test:
+
+| Problem | Fix |
+|---|---|
+| Blocker: a word filter on fix commands (`up`/`start`/`fix` …) rejected real fixes such as `bash scripts/db-up.sh`, `npm run db:up`, `make db`, `brew services run postgresql`, `./scripts/dbup.sh`, so no lesson was recorded | The fix is judged by behaviour: any command that changed state (not read-only), succeeded, and had an unmasked exit status, between the failure and the successful retry or before it in the same line. Tested with seven neutral names; the next session shows the lesson before the command |
+| Install lines pointed at the wrong repository | `/plugin marketplace add dmytro-bei/engram`; marketplace owner and plugin author updated. Public install is unverified until the code is pushed |
+| README said "never read" rules cover `Glob`, but the `PreToolUse` matcher did not include it | `Glob` added to the matcher; the guardian also reads the folder before the first wildcard of `pattern`. Test: a protected folder is denied for `Glob` by `path` and by `pattern` |
+| Exceptions and corrections were detected by English and Cyrillic phrase lists | The lists are gone. Claude, which understands any language, calls the new `exception` tool (or `remember` for corrections). The hook verifies only language-independent facts: the quote is in the user's latest message, and the path or command is exactly what the rule protects. The `[engram:once id path]` directive stays as a model-free path. Tests in German, Japanese, French and Italian (exceptions) and German and Japanese (corrections) |
+| README line endings | The working copy is LF only. `core.autocrlf=true` converts on checkout; nothing mixed |
+
+The Linux run of this round is in the work log for this change.
 
 ## Not verified here
 

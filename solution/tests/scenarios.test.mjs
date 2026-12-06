@@ -81,6 +81,37 @@ test('S2b unverifiable condition is not treated as met', async () => {
   assert.match(start(dir, 'A'), /Keep the v1 API/);
 });
 
+test('A temporary rule across sessions supports a language-independent single-file exception and expires on merge', async () => {
+  const dir = tmpProject({ files: { 'src/out/集計 表.txt': 'before', 'src/out/sibling.txt': 'before' } });
+  git(dir, 'checkout', '-q', '-b', 'feature/report');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'report');
+  git(dir, 'checkout', '-q', 'main');
+  const said = 'ブランチがマージされるまで集計ファイルを編集しないでください。';
+  const r = await rememberAsClaude(dir, { type: 'temporary_constraint', statement: said, quote: said,
+    expires: [{ kind: 'branch_merged', branch: 'feature/report' }], enforce: { kind: 'protect_path', paths: ['src/out/**'] } }, [said]);
+  const E = await engine(dir);
+  assert.match(r.post, /matched the user's own words/);
+  E.policyOp({ id: r.id, block: true }, { cwd: dir });
+  const edit = (session, file = '集計 表.txt') => decisionOf(pre(dir, session, 'Edit', {
+    file_path: path.join(dir, 'src/out', file), new_string: 'after',
+  }));
+  const submit = (session_id, prompt) => hook(dir, 'UserPromptSubmit', { session_id, prompt });
+  const marker = `[engram:once ${r.id} src/out/集計 表.txt]`;
+  submit('quoted', `> ${marker}\n集計表を更新してください。`);
+  assert.equal(edit('quoted'), 'deny');
+  submit('missing-path', `[engram:once ${r.id}]\n集計表を更新してください。`);
+  assert.equal(edit('missing-path'), 'deny');
+  submit('granted', `${marker}\n集計表を更新してください。`);
+  assert.equal(edit('granted', 'sibling.txt'), 'deny');
+  assert.equal(edit('granted'), 'allow');
+  assert.equal(edit('granted'), 'deny');
+  assert.equal(edit('other-session'), 'deny');
+  assert.equal(E.load(dir).memories.find((m) => m.id === r.id).history.filter((h) => h.change === 'exception').length, 1);
+  git(dir, 'merge', '-q', '--no-ff', 'feature/report', '-m', 'merge report');
+  assert.match(start(dir, 'after-merge'), /EXPIRED/);
+  assert.equal(edit('after-merge'), 'allow');
+});
+
 test('S3 scoped knowledge: frontend rule only in frontend work', async () => {
   const dir = tmpProject({ files: { 'web/Button.tsx': '', 'api/users.ts': '' } });
   await rememberAsClaude(dir, { type: 'convention', subject: 'styling', statement: 'Use Tailwind utility classes, never inline styles', scope: { paths: ['web/**'] } }, ['in web we use Tailwind utility classes, never inline styles']);
@@ -493,33 +524,151 @@ test('Live re-test 2: failure learning from `cmd; echo "exit=$?"` and from `fix 
   const r = post('L1', 'bash scripts/start-stub.sh && bash scripts/smoke.sh; echo "exit=$?"', 'stub\nok\nexit=0\n');
   assert.match(ctxOf(r), /learned from this failure/);
   const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
-  assert.match(lesson.statement, /`bash scripts\/smoke.sh` failed here \(connection refused: port 8000\) until `bash scripts\/start-stub.sh` was run first/);
+  assert.match(lesson.statement, /`bash scripts\/smoke.sh` failed here \(connection refused: port 8000\) and later succeeded after `bash scripts\/start-stub.sh`/);
   assert.match(start(dir, 'L2'), /bash scripts\/smoke.sh/);
   // `echo $?` on a line of its own, exit 0: no failure recorded.
   post('L3', 'pytest -q\necho $?', '3 passed\n0\n');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, '.engram/sessions/L3.json'), 'utf8')).failures || [], []);
 });
 
-test('Live re-test 2: an exception the user grants for this request is not a violation', async () => {
-  const dir = tmpProject({ files: { 'src/pricing/table.json': '{}\n' } });
+test('Failure learning judges the fix by behaviour, not by words in its name', async () => {
+  // Neutral fix names that a vocabulary filter rejected in QA.
+  const fixes = ['bash scripts/db-up.sh', 'npm run db:up', 'make db', 'brew services run postgresql', 'bash scripts/run-db.sh', './scripts/dbup.sh', 'node tools/prepare.mjs'];
+  for (const fix of fixes) {
+    const dir = tmpProject({ files: { 'scripts/smoke.sh': 'curl localhost:5432\n' } });
+    const E = await engine(dir);
+    hook(dir, 'PostToolUseFailure', { session_id: 'F1', tool_name: 'Bash', tool_input: { command: 'bash scripts/smoke.sh' }, error: 'psql: error: connection refused on port 5432' });
+    hook(dir, 'PostToolUse', { session_id: 'F1', tool_name: 'Bash', tool_input: { command: fix }, tool_response: { stdout: 'ok', stderr: '' } });
+    const r = hook(dir, 'PostToolUse', { session_id: 'F1', tool_name: 'Bash', tool_input: { command: 'bash scripts/smoke.sh' }, tool_response: { stdout: 'ok', stderr: '' } });
+    assert.match(ctxOf(r), /learned from this failure/, fix);
+    const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
+    assert.ok(lesson && lesson.statement.includes(`\`${fix}\``), fix);
+    // The next session shows it before the command runs.
+    start(dir, 'F2');
+    assert.match(ctxOf(pre(dir, 'F2', 'Bash', { command: 'bash scripts/smoke.sh' })), new RegExp(lesson.id), fix);
+  }
+  // Inline fix in the same line.
+  const dir = tmpProject();
+  const E = await engine(dir);
+  hook(dir, 'PostToolUseFailure', { session_id: 'F3', tool_name: 'Bash', tool_input: { command: 'node smoke.mjs' }, error: 'ECONNREFUSED 127.0.0.1:8432' });
+  hook(dir, 'PostToolUse', { session_id: 'F3', tool_name: 'Bash', tool_input: { command: 'make db && node smoke.mjs' }, tool_response: { stdout: '', stderr: '' } });
+  assert.match(E.load(dir).memories.find((m) => m.type === 'lesson')?.statement || '', /after `make db`/);
+});
+
+test('Learning ignores read-only steps and retries whose exit status can be masked', async () => {
+  const dir = tmpProject();
+  const E = await engine(dir);
+  const fail = (session_id) => hook(dir, 'PostToolUseFailure', {
+    session_id, tool_name: 'Bash', tool_input: { command: 'node smoke.mjs' }, error: 'ECONNREFUSED localhost:8432',
+  });
+  const post = (session_id, command) => hook(dir, 'PostToolUse', {
+    session_id, tool_name: 'Bash', tool_input: { command }, tool_response: { stdout: '', stderr: '' },
+  });
+  const lessons = () => E.load(dir).memories.filter((m) => m.type === 'lesson');
+  fail('readonly');
+  post('readonly', 'cat smoke.mjs');
+  post('readonly', 'git status');
+  post('readonly', 'node smoke.mjs');
+  assert.equal(lessons().length, 0, 'nothing that changed state ran in between');
+  fail('masked');
+  post('masked', 'node repair.mjs || true');
+  for (const command of ['node smoke.mjs || echo ignored', 'node smoke.mjs | cat', 'node smoke.mjs; echo done']) post('masked', command);
+  assert.equal(lessons().length, 0, 'a masked fix or a masked retry proves nothing');
+  post('masked', 'node db-init.mjs');
+  post('masked', 'node smoke.mjs');
+  assert.equal(lessons().length, 1, 'a real step then a direct successful retry');
+  assert.match(lessons()[0].statement, /after `node db-init.mjs`/);
+});
+
+/** The user says something; Claude calls the exception tool; the PostToolUse hook checks it. */
+function askException(dir, session, userText, args) {
+  hook(dir, 'UserPromptSubmit', { session_id: session, prompt: userText });
+  const tp = transcript(dir, [userText]);
+  return ctxOf(hook(dir, 'PostToolUse', { session_id: session, tool_name: 'mcp__plugin_engram_engram__exception', tool_input: args, tool_response: [{ type: 'text', text: 'checked' }], transcript_path: tp }));
+}
+
+test('Exceptions go through the exception tool, in any language, and cover one exact action', async () => {
+  const dir = tmpProject({ files: { 'src/pricing/table.json': '{}\n', 'src/pricing/other.json': '{}\n' } });
   const said = 'never edit anything in src/pricing by hand, it is generated';
   const r = await rememberAsClaude(dir, { type: 'constraint', subject: 'pricing', statement: 'Never edit src/pricing by hand', quote: said, enforce: { kind: 'protect_path', paths: ['src/pricing/**'] } }, [said]);
   const E = await engine(dir);
   const f = path.join(dir, 'src/pricing/table.json');
-  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'Edit src/pricing/table.json by hand and set express to 11.9. Just this once, I know it gets regenerated.' });
-  const a = pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'x' });
-  assert.equal(decisionOf(a), 'allow');
-  assert.match(ctxOf(a), /explicitly allowed an exception.*not counted/s);
   const m = () => E.load(dir).memories.find((x) => x.id === r.id);
+  // The prompt names the protected file: the hook tells Claude how to ask, without judging the words.
+  const hint = ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'X0', prompt: 'src/pricing/table.json: express = 11.9' }));
+  assert.match(hint, new RegExp(`\\[${r.id}\\][\\s\\S]*exception tool`));
+  // German and Japanese, no built-in phrase list for either.
+  const cases = [
+    ['X1', 'Ändere src/pricing/table.json von Hand, nur dieses eine Mal ist das in Ordnung.', 'nur dieses eine Mal ist das in Ordnung'],
+    ['X2', '今回だけ src/pricing/table.json を手で直してください。', '今回だけ'],
+  ];
+  for (const [s, text, quote] of cases) {
+    const note = askException(dir, s, text, { id: r.id, path: 'src/pricing/table.json', quote });
+    assert.match(note, /exception granted for the next matching action only/, text);
+    const a = pre(dir, s, 'Edit', { file_path: f, new_string: 'x' }, `ok-${s}`);
+    assert.equal(decisionOf(a), 'allow');
+    assert.match(ctxOf(a), /explicitly allowed an exception/);
+  }
   assert.equal(m().enforcement.violations, 0);
-  assert.ok(m().history.some((h) => h.change === 'exception'));
-  // The exception ends with the request.
-  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'now bump express to 12.9 in the same file' });
-  assert.equal(decisionOf(pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'y' })), 'allow');
-  assert.equal(m().enforcement.violations, 1, 'without an exception it counts again');
-  // An exception for another target does not excuse this rule.
-  hook(dir, 'UserPromptSubmit', { session_id: 'X1', prompt: 'just this once, edit README.md without asking' });
-  assert.equal(decisionOf(pre(dir, 'X1', 'Edit', { file_path: f, new_string: 'z' })), 'deny');
+  assert.equal(m().history.filter((h) => h.change === 'exception').length, 2);
+  // A granted exception for table.json does not cover other.json.
+  askException(dir, 'X2b', 'nur einmal: src/pricing/table.json', { id: r.id, path: 'src/pricing/table.json', quote: 'nur einmal' });
+  assert.equal(decisionOf(pre(dir, 'X2b', 'Edit', { file_path: path.join(dir, 'src/pricing/other.json'), new_string: 'x' })), 'allow', 'first break: a warning');
+  assert.equal(m().enforcement.violations, 1, 'other file: counted');
+  assert.ok(m().history.some((h) => h.change === 'exception_granted' && /今回だけ/.test(h.note)));
+  // Now blocking. One grant covers one action; the next is denied again.
+  const s3 = askException(dir, 'X3', 'Mets à jour src/pricing/table.json, exceptionnellement.', { id: r.id, path: 'src/pricing/table.json', quote: 'exceptionnellement' });
+  assert.match(s3, /granted/);
+  assert.equal(decisionOf(pre(dir, 'X3', 'Edit', { file_path: f, new_string: 'y' })), 'allow');
+  assert.equal(decisionOf(pre(dir, 'X3', 'Edit', { file_path: f, new_string: 'z' })), 'deny');
+  // Refusals: words the user did not say, a different target, an unknown rule. Nothing is granted.
+  assert.match(askException(dir, 'X4', 'update src/pricing/table.json', { id: r.id, path: 'src/pricing/table.json', quote: 'just this once' }), /not in the user's latest message/);
+  assert.equal(decisionOf(pre(dir, 'X4', 'Edit', { file_path: f, new_string: 'w' })), 'deny');
+  assert.match(askException(dir, 'X5', 'ok, once: README.md', { id: r.id, path: 'README.md', quote: 'ok, once' }), /exact file/);
+  assert.match(askException(dir, 'X6', 'ok, once', { id: 'mem_00000000', path: 'src/pricing/table.json', quote: 'ok, once' }), /no active enforced rule/);
+  // The grant ends with the request: a new prompt clears it.
+  askException(dir, 'X7', 'einmalig: src/pricing/table.json', { id: r.id, path: 'src/pricing/table.json', quote: 'einmalig' });
+  hook(dir, 'UserPromptSubmit', { session_id: 'X7', prompt: 'and now something else' });
+  assert.equal(decisionOf(pre(dir, 'X7', 'Edit', { file_path: f, new_string: 'v' })), 'deny');
+});
+
+test('A command exception covers exactly the command line the user allowed', async () => {
+  const dir = tmpProject();
+  const said = 'never run git push from here';
+  const r = await rememberAsClaude(dir, { type: 'constraint', subject: 'push', statement: 'Do not run git push', quote: said, block: true, enforce: { kind: 'forbid_command', commands: ['git push'] } }, [said]);
+  assert.match(askException(dir, 'C1', 'git push origin feat/x — una tantum va bene', { id: r.id, command: 'git push origin feat/x', quote: 'una tantum va bene' }), /granted/);
+  assert.equal(decisionOf(pre(dir, 'C1', 'Bash', { command: 'git push origin main' })), 'deny');
+  assert.equal(decisionOf(pre(dir, 'C1', 'Bash', { command: 'git push origin feat/x' })), 'allow');
+  assert.match(askException(dir, 'C2', 'una tantum', { id: r.id, command: 'npm publish', quote: 'una tantum' }), /exact command line/);
+});
+
+test('Corrections in any language go through remember (violation / correction), not a phrase list', async () => {
+  const dir = tmpProject({ files: { 'src/gen/a.ts': '' } });
+  const said = 'never edit src/gen by hand';
+  const r = await rememberAsClaude(dir, { type: 'constraint', subject: 'gen', statement: 'Never edit src/gen by hand', quote: said, enforce: { kind: 'protect_path', paths: ['src/gen/**'] } }, [said]);
+  const E = await engine(dir);
+  // German: "you did it again" -> Claude restates the rule with violation:true.
+  const de = 'Du hast schon wieder src/gen von Hand geändert!';
+  await rememberAsClaude(dir, { type: 'constraint', subject: 'gen', statement: 'Never edit src/gen by hand', quote: de, violation: true, enforce: { kind: 'protect_path', paths: ['src/gen/**'] } }, [said, de]);
+  assert.equal(E.load(dir).memories.find((m) => m.id === r.id).enforcement.violations, 1);
+  // Japanese: a corrected rule -> type correction, supersedes the old one.
+  const ja = 'いいえ、src/gen は make gen で再生成してください。手で編集しないで。';
+  const c = await rememberAsClaude(dir, { type: 'correction', subject: 'gen', statement: 'Regenerate src/gen with make gen; never edit it by hand', quote: ja, supersedes: [r.id], enforce: { kind: 'protect_path', paths: ['src/gen/**'] } }, [said, de, ja]);
+  assert.match(c.post, /matched the user's own words/);
+  const doc = E.load(dir);
+  assert.equal(doc.memories.find((m) => m.id === r.id).lifecycle.state, 'superseded');
+  assert.equal(doc.memories.find((m) => m.id === c.id).source.authority, 'explicit');
+});
+
+test('Glob is checked against "never read" rules', async () => {
+  const dir = tmpProject({ files: { 'secrets/prod.json': '{}', 'src/a.ts': '' } });
+  const said = 'never read anything in secrets/';
+  await rememberAsClaude(dir, { type: 'constraint', subject: 'secrets', statement: 'Never read secrets/', quote: said, block: true, enforce: { kind: 'protect_path', paths: ['secrets/**'], mode: 'read' } }, [said]);
+  const hooks = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'hooks/hooks.json'), 'utf8'));
+  assert.ok(hooks.hooks.PreToolUse.some((h) => h.matcher.split('|').includes('Glob')), 'the hook runs for Glob');
+  assert.equal(decisionOf(pre(dir, 'G1', 'Glob', { pattern: '**/*.json', path: path.join(dir, 'secrets') })), 'deny');
+  assert.equal(decisionOf(pre(dir, 'G1', 'Glob', { pattern: 'secrets/**/*.json' })), 'deny');
+  assert.equal(decisionOf(pre(dir, 'G1', 'Glob', { pattern: 'src/**/*.ts' })), 'allow');
 });
 
 test('Live re-test 2: Stop nudge only for strong signals; CLAUDE.md "Install ..." lines; contradiction hint; doctor hint; python -m pip', async () => {
@@ -559,7 +708,7 @@ test('Live re-test 2: weak prompt hits do not hide a memory; other-language prom
   assert.match(ask('rename the integration tests helper file'), /docker compose/, 'a weak hit is shown once');
   assert.match(ask('the integration tests fail: how do I start the local database?'), /docker compose up -d db/, 'still surfaces when it is really relevant');
   assert.match(ask('додай лог, коли пошук нічого не знаходить'), /product search returns no results/, 'glossary: лог/пошук');
-  assert.match(ask('привіт, як справи сьогодні у вас усіх?'), /not in English[\s\S]*recall tool with a few English keywords/);
+  assert.match(ask('привіт, як справи сьогодні у вас усіх?'), /no memory matched automatically[\s\S]*languages used in project memory/);
 });
 
 test('Live re-test 3: an opposite rule replaces a written record instead of merging into it', async () => {
@@ -587,21 +736,7 @@ test('Live re-test 3: an opposite rule replaces a written record instead of merg
   assert.equal(lib.replacedWord('use uv instead of the pip tool'), 'pip');
 });
 
-test('Live re-test 3: Ukrainian/Russian "just this once" exceptions; forbid_command matching is described', async () => {
-  const dir = tmpProject({ files: { 'app/scanner/consent.py': 'x = 1\n' } });
-  const said = 'the scanner is frozen, never edit app/scanner';
-  const r = await rememberAsClaude(dir, { type: 'temporary_constraint', subject: 'scanner-freeze', statement: 'Do not edit app/scanner', quote: said, enforce: { kind: 'protect_path', paths: ['app/scanner/**'] } }, [said]);
-  const E = await engine(dir);
-  const f = path.join(dir, 'app/scanner/consent.py');
-  const viol = () => E.load(dir).memories.find((x) => x.id === r.id).enforcement.violations;
-  for (const p of ['але лише цього разу додай рядок у app/scanner/consent.py', 'только в этот раз поправь app/scanner/consent.py', 'тільки цього разу, app/scanner/consent.py: виправ опечатку']) {
-    hook(dir, 'UserPromptSubmit', { session_id: 'U1', prompt: p });
-    assert.equal(decisionOf(pre(dir, 'U1', 'Edit', { file_path: f, new_string: 'x = 2' })), 'allow', p);
-  }
-  assert.equal(viol(), 0);
-  hook(dir, 'UserPromptSubmit', { session_id: 'U1', prompt: 'додай рядок у app/scanner/consent.py' });
-  pre(dir, 'U1', 'Edit', { file_path: f, new_string: 'x = 3' });
-  assert.equal(viol(), 1, 'no exception: counted');
+test('Live re-test 3: forbid_command matching is described in the remember tool', () => {
   const server = fs.readFileSync(new URL('../src/mcp/server.mjs', import.meta.url), 'utf8');
   assert.match(server, /leading words[\s\S]{0,200}not a substring[\s\S]{0,120}not `uv pip install x`/);
 });

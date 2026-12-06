@@ -26,7 +26,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob",
         "hooks": [
           {
             "type": "command",
@@ -38,7 +38,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__plugin_engram_engram__remember",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__plugin_engram_engram__remember|mcp__plugin_engram_engram__exception",
         "hooks": [
           {
             "type": "command",

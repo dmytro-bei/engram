@@ -33,6 +33,11 @@ export function describeAction(root, toolName, input = {}) {
     a.kind = 'read';
     const p = input.file_path || input.path;
     if (p) a.rawPaths.push(String(p));
+    // Glob {pattern: "secrets/**/*.json"}: the folder before the first wildcard is what it lists.
+    if (toolName === 'Glob' && input.pattern) {
+      const base = String(input.pattern).replace(/\\/g, '/').split('/').filter((s, i, all) => !/[*?[{]/.test(s) && all.slice(0, i).every((x) => !/[*?[{]/.test(x))).join('/');
+      if (base) a.rawPaths.push(p ? path.join(String(p), base) : base);
+    }
   }
   const rel = (list) => list.map((p) => relToRoot(root, p)).filter((p) => p != null && p !== '');
   a.paths = rel(a.rawPaths);
@@ -122,12 +127,12 @@ export function denyMessage(denies) {
   });
   return `ENGRAM blocked this action before it ran.\n${lines.join('\n')}\n`
     + 'Do not retry it in another form (other tool, shell redirection, another path). Find a compliant alternative, '
-    + 'or ask the user — if they change the rule, record that with the engram remember tool (it supersedes the old rule) or they can run /engram:forget.';
+    + 'or ask the user. If the user explicitly allowed this exact action once in their latest message (in any language), call the engram exception tool with {id, path or command, quote} and then retry it once. If they change the rule, record that with the engram remember tool (it supersedes the old rule) or they can run /engram:forget.';
 }
 
 export function warnMessage(warns) {
   return 'ENGRAM rule reminder — this action goes against a recorded project rule:\n'
     + warns.map(({ m, why }) => `• [${m.id}] "${m.statement}"${m.reason ? ` — why: ${m.reason}` : ''} (this action ${why}).`
       + (canBlock(m) ? ' If it is broken again, ENGRAM will block it.' : '')).join('\n')
-    + '\nIf this was not intended, undo it and follow the rule.';
+    + '\nIf this was not intended, undo it and follow the rule. If the user explicitly allowed it once, call the engram exception tool before such an action so it is not counted.';
 }

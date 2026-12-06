@@ -23,11 +23,6 @@ const CORRECTION_CUES = /\b(i (told|said|asked) you|(you|it|that) (did|broke|hap
 const STRONG_CUES = /\b(always|never|ever|from now on|going forward|from here on|in (this|the) (project|repo|codebase) we|we (decided|agreed|chose)|(i|[A-Z]\w+) and i (decided|agreed|chose)|decided (on|that|to)|agreed (on|that|to)|(our|the) (convention|policy|rule) is|(please|just) remember|remember (this|that|these|them)|until [\w./-]+ (is|gets) (merged|released|done)|leave [\w./*-]+ (alone|untouched|frozen))\b/i;
 const ONE_OFF = /\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:any(?:thing)?(?: other| else)?|the other)\b(?: [a-z]+)?(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) (?:change|edit|modify|touch) (?:the )?(?:files?|code)\b(?! (?:in|under|inside|of)\b)|\b(?:don'?t|do not) run (?:any |the )?(?:commands?|anything|tests?)\b(?! (?:in|under|inside|on|against)\b)|\b(?:for now|this time|right now|just this once)\b/gi;
 
-// The user explicitly allows breaking a rule for this one request.
-const EXCEPTION_RE = /\b(just this once|only this once|this one time|(as )?a one[- ]?(time|off) exception|make an exception|as an exception|i know (it|the rule|that|this)\b[^.!?\n]{0,80}\b(but|anyway|still)|ignore (the|that|this) rule|override (the|that|this) rule|i (accept|take) (the|that) risk|i('| a)m allowing it|you (have|got) my (ok|permission))\b/i;
-const EXCEPTION_CYR = /(лише|тільки|лиш|тiльки)\s+(цього|цей|один)\s+(разу|раз)|(цього|цей)\s+раз\s+(можна|дозволяю)|один\s+раз\s+(можна|можно|дозволяю|разрешаю)|(только|лишь)\s+(в\s+)?(этот|один)\s+раз|в\s+этот\s+раз\s+(можно|разрешаю)|в\s+виняток|як\s+виняток|в\s+порядке\s+исключения|как\s+исключение|зроби\s+виняток|сделай\s+исключение|я\s+(знаю|в\s+курсі|в\s+курсе)[^.!?\n]{0,80}(але|но|все\s+одно|всё\s+равно|все\s+равно)/i;
-export const grantsException = (prompt) => EXCEPTION_RE.test(String(prompt || '')) || EXCEPTION_CYR.test(String(prompt || ''));
-
 /** Classify a user prompt. Pure function over the prompt; nothing is stored. */
 export function classifyPrompt(prompt) {
   const p = String(prompt || '');
@@ -81,11 +76,11 @@ export function recentUserTexts(transcriptPath, maxMessages = 12) {
  * statement's content words to appear in one user message.
  */
 export function verifyFromUser(texts, quote, statement) {
-  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const norm = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
   const q = norm(quote);
   for (const t of texts) {
     const nt = norm(t);
-    if (q.length >= 8 && nt.includes(q)) return { verified: true, quote };
+    if (q && (nt === q || (q.length >= 8 && nt.includes(q)))) return { verified: true, quote };
   }
   const st = new Set(tokenize(statement));
   if (st.size >= 2) {

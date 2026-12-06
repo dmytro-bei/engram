@@ -82,13 +82,22 @@ export function stem(w) {
   return w;
 }
 
+const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+
 export function tokenize(text, { keepStop = false } = {}) {
   const out = [];
-  for (const raw of String(text || '').toLowerCase().split(/[^\p{L}\p{N}_@.-]+/u)) {
+  for (const raw of String(text || '').normalize('NFC').toLowerCase().split(/[^\p{L}\p{M}\p{N}_@.-]+/u)) {
     for (const part of raw.split(/[._-]+/)) {
+      if (!part) continue;
+      if (!/^[a-z0-9@]+$/.test(part)) {
+        for (const { segment, isWordLike } of wordSegmenter.segment(part)) {
+          if (!isWordLike) continue;
+          if (/[Ѐ-ӿ]/.test(segment) && segment.length >= 2) out.push(segment, ...cyrillicForms(segment));
+          else out.push(segment);
+        }
+        continue;
+      }
       if (part.length < 2) continue;
-      if (/[Ѐ-ӿ]/.test(part)) { out.push(...cyrillicForms(part)); continue; }
-      if (!/^[a-z0-9@]+$/.test(part)) { out.push(part); continue; } // other scripts: as written
       if (!keepStop && STOP.has(part)) continue;
       out.push(stem(part));
     }
@@ -96,12 +105,12 @@ export function tokenize(text, { keepStop = false } = {}) {
   return out;
 }
 
-// Cyrillic (Ukrainian/Russian): a 5-letter prefix absorbs most inflection ("пошук", "пошуку", "пошуком"),
+// Cyrillic: a 5-letter prefix absorbs most inflection ("пошук", "пошуку", "пошуком"),
 // and a Latin transliteration lets borrowed tech words meet their English form ("постгрес" -> "postgres").
 const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', ґ: 'g', д: 'd', е: 'e', є: 'ie', ё: 'e', ж: 'zh', з: 'z', и: 'i', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n',
   о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'iu', я: 'ia', "'": '' };
 const CYR_STOP = new Set(['це', 'що', 'як', 'для', 'та', 'або', 'але', 'не', 'на', 'по', 'до', 'від', 'ми', 'ти', 'він', 'вона', 'вони', 'мені', 'треба', 'будь', 'ласка', 'это', 'что', 'как', 'для', 'или', 'но', 'мы', 'ты', 'он', 'она', 'они', 'мне', 'надо', 'пожалуйста', 'чтобы', 'щоб']);
-// A small Ukrainian/Russian → English glossary of common development words, matched by word start,
+// A small glossary mapping Cyrillic terms to English of common development words, matched by word start,
 // so "запусти базу" can meet "start the database". Deliberately short; aliases cover the rest.
 const GLOSSARY = [
   ['баз', 'database'], ['бд', 'database'], ['тест', 'test'], ['лог', 'log'], ['пошук', 'search'], ['поиск', 'search'],

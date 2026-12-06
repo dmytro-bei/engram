@@ -11,13 +11,53 @@ import { remember as libRemember, settleProvenance, forget as libForget, similar
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel } from './cognition/guardian.mjs';
-import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, grantsException } from './cognition/observer.mjs';
+import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
 import { signature, runsCommand, exitProbe } from './core/shell.mjs';
 import { buildTwin, twinLine } from './core/twin.mjs';
 
 export const REMEMBER_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__remember$/;
 export const ENGRAM_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__/;
+export const EXCEPTION_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__exception$/;
+
+const normWords = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+
+/**
+ * One-off exception asked for by Claude through the exception tool. Language-independent checks only:
+ * the quote must be in the user's latest message, and the target must be exactly what the rule protects.
+ * Whether those words grant an exception is Claude's reading; the quote is kept in the rule's history.
+ */
+export function grantException(root, sess, { id, path: p, command, quote } = {}, lastUserText) {
+  const doc = load(root);
+  const rule = doc.memories.find((m) => m.id === String(id || '') && isEffective(m) && m.enforce);
+  if (!rule) return { ok: false, why: `there is no active enforced rule ${id || '(no id)'}.` };
+  const q = normWords(quote);
+  if (!q || !lastUserText || !normWords(lastUserText).includes(q)) return { ok: false, why: 'the quote is not in the user\'s latest message. Only the user can allow an exception, in their own words.' };
+  if (!scanValue(quote).ok) return { ok: false, why: 'the quote looks like it holds a secret; quote only the words that allow the exception.' };
+  const e = rule.enforce;
+  sess.exceptionFor = []; sess.exceptionPaths = []; sess.exceptionCommands = [];
+  let target;
+  if (e.paths?.length) {
+    const rel = p ? relToRoot(root, String(p)) : null;
+    if (!rel || !(matchesAny(rel, e.paths) || matchesAny(`${rel}/x`, e.paths))) return { ok: false, why: `give the exact file the user allowed, inside ${e.paths.join(', ')}.` };
+    const dir = fs.statSync(path.resolve(root, rel), { throwIfNoEntry: false })?.isDirectory();
+    sess.exceptionPaths = [dir ? `${rel.replace(/\/$/, '')}/` : rel];
+    target = rel;
+  } else if (e.kind === 'forbid_command' || e.kind === 'require_before') {
+    const cmds = [...(e.commands || []), ...(e.command ? [e.command] : [])];
+    if (!command || !cmds.some((c) => runsCommand(String(command), c))) return { ok: false, why: `give the exact command line the user allowed (one that runs ${cmds.map((c) => `\`${c}\``).join(', ')}).` };
+    sess.exceptionCommands = [String(command)];
+    target = `\`${clip(command, 80)}\``;
+  } else return { ok: false, why: 'this rule has no single target an exception can name.' };
+  sess.exceptionFor = [rule.id];
+  sess.exceptionGrant = eventKey(crypto.randomUUID());
+  transact(root, (d) => { const m = d.memories.find((x) => x.id === rule.id); if (m) m.history.push({ rev: m.rev, at: nowIso(), change: 'exception_granted', note: clip(`"${quote}" for ${target}`, 160) }); });
+  return { ok: true, rule, target };
+}
+
+export function exceptionOp(args = {}) {
+  return `Request recorded for [${args.id || '?'}]. ENGRAM now checks that the quote is in the user's latest message and that the target is what the rule protects; its note after this call says whether the exception was granted. Without a grant the rule applies as usual.`;
+}
 
 // ───────────────────────── sessions (sanitized, per session) ─────────────────────────
 const sid = (s) => String(s || 'nosession').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'nosession';
@@ -208,8 +248,9 @@ export function writeMemoryMd(root, doc) {
 }
 
 const INSTRUCTIONS = `How this memory works: ENGRAM records knowledge through the MCP tool "remember" (server "engram").
-- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), aliases (3-5 search words in the user's language when they did not write in English), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
-- If it replaces an earlier memory, pass supersedes:[id] — never leave two contradicting rules. If the user says a rule was broken again, call remember with the same rule and violation:true.
+- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line in the user's language), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), aliases (3-5 search terms the user would use, including terms in other languages used in the project), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
+- If it replaces an earlier memory, pass supersedes:[id] — never leave two contradicting rules. If the user corrects you or says a rule was broken again, in any language, call remember: the same rule with violation:true, or the corrected rule with type "correction" and supersedes:[id].
+- If the user explicitly allows breaking an enforced rule once (any language), call the exception tool before the action with the rule id, the exact path or command, and their words as quote.
 - Do not record one-off task steps. Never put secret values in memory: name the variable or file, never its value.`;
 
 // ───────────────────────── hook operations ─────────────────────────
@@ -277,8 +318,8 @@ function markUsed(root, ids) {
   try { transact(root, (d) => { for (const m of d.memories) if (ids.includes(m.id)) { m.usage++; m.lastUsedAt = nowIso(); } }); } catch { /* best effort */ }
 }
 
-function exceptedRules(doc, prompt) {
-  if (!grantsException(prompt)) return [];
+/** Enforced rules whose id, path or command this prompt names (no wording involved). */
+function namedRules(doc, prompt) {
   const p = prompt.replace(/\\/g, '/');
   const mentioned = extractPaths(p);
   return doc.memories.filter((m) => isEffective(m) && m.enforce).filter((m) => {
@@ -304,7 +345,16 @@ export function userPrompt(input) {
   sess.strongDecision = !!(cls.strong || cls.correction);
   // A one-off exception the user grants in this request ("just this once, edit src/pricing/x")
   // is not a violation. It names the rule's target; it ends with the next prompt.
-  sess.exceptionFor = exceptedRules(doc, prompt);
+  const directive = /^\[engram:once (mem_[a-f0-9]{8})(?: ([^\r\n\]]+))?\][ \t]*(?:\r?\n|$)/.exec(prompt);
+  const exactPath = directive?.[2] ? relToRoot(root, directive[2]) : null;
+  const rule = directive && doc.memories.find((m) => m.id === directive[1] && isEffective(m) && m.enforce);
+  // No phrase list decides whether the user granted an exception: the user types the directive, or
+  // Claude (the language layer) calls the exception tool, whose quote must be in this very message.
+  sess.exceptionFor = directive && rule && (!rule.enforce.paths?.length || exactPath && matchesAny(exactPath, rule.enforce.paths)) ? [rule.id] : [];
+  sess.exceptionPaths = sess.exceptionFor.length && exactPath ? [exactPath] : [];
+  sess.exceptionCommands = [];
+  sess.exceptionGrant = sess.exceptionFor.length ? eventKey(crypto.randomUUID()) : null;
+  const named = directive ? [] : namedRules(doc, prompt);
   sess.rememberedThisTurn = false;
   sess.stopNudged = false;
   const out = [];
@@ -326,11 +376,10 @@ export function userPrompt(input) {
     sess.injected = [...new Set([...(sess.injected || []), ...strongIds])];
     sess.weakShown = [...new Set([...(sess.weakShown || []), ...r.ids.filter((id) => !strongIds.includes(id))])].slice(-50);
   }
-  const letters = prompt.match(/\p{L}/gu) || [];
-  const cyr = letters.filter((ch) => /[Ѐ-ӿ]/.test(ch)).length;
-  if (!hits.length && letters.length >= 12 && cyr / letters.length > 0.5 && doc.memories.some(isEffective)) {
-    out.push('ENGRAM: this request is not in English, and project memory is mostly written in English, so nothing matched it automatically. If the task may depend on project rules or decisions, call the engram recall tool with a few English keywords for it.');
+  if (!hits.length && /\p{L}/u.test(prompt) && doc.memories.some(isEffective)) {
+    out.push('ENGRAM: no memory matched automatically. If project rules or decisions may apply, call the engram recall tool using paths, command names, or search terms in the languages used in project memory.');
   }
+  if (named.length) out.push(`ENGRAM: this request names what enforced rule(s) ${named.map((id) => `[${id}]`).join(', ')} protect. If, in this message and in any language, the user explicitly allows breaking one of them once, call the engram exception tool BEFORE the action with {id, path or command (the exact target), quote (the user's exact words that allow it)}. If they did not, follow the rule.`);
   if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
   else if (cls.decision) out.push('ENGRAM: this message may set a lasting decision, rule or preference. If so, record it with the remember tool (reason, scope, end condition, quote) before or while doing the task; if it is a one-off instruction, ignore this.');
   saveSession(root, sess);
@@ -366,21 +415,46 @@ export function preTool(input) {
   const a = res.action;
   const episode = { tool, paths: a.paths.slice(0, 3), sig: a.command ? signature(a.command) : null, at: nowIso() };
   if (scanValue(episode).ok === false) { episode.sig = null; }
-  // Rules the user excused for this request: allowed, not counted, noted in history.
-  const exc = new Set(sess.exceptionFor || []);
+  // Consume the grant under the store lock so parallel tool calls cannot share it.
+  const grant = sess.exceptionGrant;
+  const sessionKey = grant && eventKey(`exception-session:${sess.id}`);
+  const exc = new Set(grant && doc.consumedExceptions?.[sessionKey] !== grant ? sess.exceptionFor : []);
+  const targets = sess.exceptionPaths || [];
+  const cmdTargets = sess.exceptionCommands || [];
+  const sameCmd = (x, y) => String(x || '').trim().replace(/\s+/g, ' ') === String(y || '').trim().replace(/\s+/g, ' ');
+  for (const { m } of [...res.denies, ...res.warns]) {
+    if (!exc.has(m.id)) continue;
+    // A command exception covers exactly that command line.
+    if (cmdTargets.length) { if (!a.command || !cmdTargets.some((c) => sameCmd(c, a.command))) exc.delete(m.id); continue; }
+    if (!m.enforce.paths?.length) continue;
+    if (!targets.length) { exc.delete(m.id); continue; }
+    const mode = m.enforce.mode || 'write';
+    const actualPaths = m.enforce.kind === 'protect_path'
+      ? [...(mode === 'read' ? [] : a.paths), ...(mode === 'write' ? [] : a.readPaths)]
+      : a.paths;
+    const affected = actualPaths.filter((p) => matchesAny(p, m.enforce.paths) || matchesAny(`${p}/x`, m.enforce.paths));
+    if (!affected.length || !affected.every((p) => targets.some((t) => t === p || t.endsWith('/') && (`${p}/` === t || p.startsWith(t))))) {
+      exc.delete(m.id);
+    }
+  }
   const excused = [...res.denies, ...res.warns].filter((x) => exc.has(x.m.id));
   const excuseNote = [];
-  if (excused.length) {
+  if (excused.length && res.denies.every((x) => exc.has(x.m.id)) && transact(root, (d) => {
+    const event = input.tool_use_id && eventKey(input.tool_use_id);
+    if (event && d.seenEvents.includes(event)) return true;
+    if (d.consumedExceptions?.[sessionKey] === grant || loadSession(root, input.session_id).exceptionGrant !== grant) return false;
+    d.consumedExceptions ??= {};
+    d.consumedExceptions[sessionKey] = grant;
+    if (event) d.seenEvents.push(event);
+    for (const m of d.memories) if (excused.some((x) => x.m.id === m.id)) {
+      m.history.push({ rev: m.rev, at: nowIso(), change: 'exception', note: `user allowed it once: ${tool} ${episode.paths[0] || episode.sig || ''}`.trim() });
+    }
+    return true;
+  })) {
     res.denies = res.denies.filter((x) => !exc.has(x.m.id));
     res.warns = res.warns.filter((x) => !exc.has(x.m.id));
     res.decision = res.denies.length ? 'deny' : res.warns.length ? 'warn' : 'allow';
-    const evKey = eventKey(`exc:${input.tool_use_id || `${tool}:${episode.paths.join(',')}:${episode.sig}`}`);
-    transact(root, (d) => {
-      if (d.seenEvents.includes(evKey)) return;
-      d.seenEvents.push(evKey);
-      for (const m of d.memories) if (excused.some((x) => x.m.id === m.id)) m.history.push({ rev: m.rev, at: nowIso(), change: 'exception', note: `user allowed it once: ${tool} ${episode.paths[0] || episode.sig || ''}`.trim() });
-    });
-    excuseNote.push(`ENGRAM: the user explicitly allowed an exception for this request, so this action is not counted as breaking ${excused.map((x) => `[${x.m.id}] "${clip(x.m.statement, 80)}"`).join(', ')}. The rule still applies after this request.`);
+    excuseNote.push(`ENGRAM: the user explicitly allowed an exception for this action, so it is not counted as breaking ${excused.map((x) => `[${x.m.id}] "${clip(x.m.statement, 80)}"`).join(', ')}. The rule applies to subsequent actions.`);
   }
   if (res.decision === 'deny') {
     out.deny = denyMessage(res.denies);
@@ -448,6 +522,14 @@ export function postTool(input) {
   loadKnownValues(root);
   const sess = loadSession(root, input.session_id);
   const out = { root };
+  if (EXCEPTION_TOOL_RE.test(tool)) {
+    const g = grantException(root, sess, input.tool_input || {}, recentUserTexts(input.transcript_path, 1)[0]);
+    saveSession(root, sess);
+    out.context = g.ok
+      ? `ENGRAM: exception granted for the next matching action only: [${g.rule.id}] "${clip(g.rule.statement, 80)}" on ${g.target}. The rule applies again after that action, and the exception is logged in the rule's history.`
+      : `ENGRAM: no exception granted — ${g.why} Follow the rule, or ask the user.`;
+    return out;
+  }
   if (REMEMBER_TOOL_RE.test(tool)) {
     const ids = [...new Set((JSON.stringify(input.tool_response || '').match(/\b(?:mem|les)_[0-9a-f]{8}\b/g) || []))];
     sess.rememberedThisTurn = true;
@@ -486,7 +568,7 @@ export function postTool(input) {
       try { r = transact(root, (d) => storeLesson(d, cand, sess.id)); } catch (e) { if (!(e instanceof SecretRejected)) throw e; }
       if (r) {
         writeMemoryMd(root, load(root));
-        out.context = `ENGRAM learned from this failure and fix: [${r.record.id}] ${r.record.statement} It will be shown before \`${cand.trigger.command}\` in future sessions. If the real cause was different, correct it with the remember tool (type lesson, supersedes ${r.record.id}).`;
+        out.context = `ENGRAM learned from this failure and retry: [${r.record.id}] ${r.record.statement} It will be shown before \`${cand.trigger.command}\` in future sessions. If the real cause was different, correct it with the remember tool (type lesson, supersedes ${r.record.id}).`;
       }
     }
     return out;
