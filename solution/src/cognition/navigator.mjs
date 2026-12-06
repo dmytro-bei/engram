@@ -41,7 +41,7 @@ export function scoreMemory(m, q, df = {}, n = 1) {
     else if (!score && !m.scope.paths.length) return null;
   }
   // Lexical relevance (idf-weighted overlap).
-  const mt = new Set(tokenize(`${m.subject} ${m.statement} ${m.reason || ''} ${m.scope.keywords.join(' ')}`));
+  const mt = new Set(tokenize(`${m.subject} ${m.statement} ${m.reason || ''} ${m.scope.keywords.join(' ')} ${(m.aliases || []).join(' ')}`));
   let lex = 0; const shared = [];
   for (const t of mt) if (qTokens.has(t)) { lex += Math.log(1 + n / (1 + (df[t] || 0))); shared.push(t); }
   if (lex > 0) { score += lex; if (!why.length) why.push(`matches "${shared.slice(0, 3).join('", "')}"`); }
@@ -56,10 +56,13 @@ export function buildQuery({ text = '', paths = [], tool = null, command = null 
   return { tokens: new Set(tokenize(`${text} ${paths.join(' ')} ${command || ''}`)), paths, mentioned, tool, command };
 }
 
+/** A written rule from a file Claude Code already loads (CLAUDE.md and its imports): repeating it wastes context. */
+export const inModelContext = (m) => m.source.role === 'claude_md' && m.source.inContext !== false;
+
 export function rank(doc, query, { minScore = 1.2, limit = 6, exclude = new Set(), includeWritten = false } = {}) {
-  const live = doc.memories.filter((m) => isEffective(m) && !exclude.has(m.id) && (includeWritten || m.source.role !== 'claude_md'));
+  const live = doc.memories.filter((m) => isEffective(m) && !exclude.has(m.id) && (includeWritten || !inModelContext(m)));
   const df = {};
-  for (const m of live) for (const t of new Set(tokenize(`${m.subject} ${m.statement}`))) df[t] = (df[t] || 0) + 1;
+  for (const m of live) for (const t of new Set(tokenize(`${m.subject} ${m.statement} ${(m.aliases || []).join(' ')}`))) df[t] = (df[t] || 0) + 1;
   return live.map((m) => ({ m, r: scoreMemory(m, query, df, live.length) }))
     .filter((x) => x.r && x.r.score >= minScore)
     .sort((a, b) => b.r.score - a.r.score)
@@ -93,11 +96,15 @@ export function renderMemory(m, { why = null } = {}) {
 
 export function renderList(items, budget) {
   const out = [];
+  // Ids of the memories actually rendered: only these count as "shown" for the session.
+  // Anything cut by the budget must stay retrievable by later prompts.
+  out.ids = [];
   let used = 0;
   for (const it of items) {
-    const line = renderMemory(it.m || it, { why: it.why?.[0] });
-    if (used + line.length > budget) { out.push(`- …${items.length - out.length} more (ask /engram:recall)`); break; }
-    out.push(line); used += line.length;
+    const m = it.m || it;
+    const line = renderMemory(m, { why: it.why?.[0] });
+    if (used + line.length > budget) { out.push(`- …${items.length - out.ids.length} more, brought up when a request matches them (or ask /engram:recall)`); break; }
+    out.push(line); out.ids.push(m.id); used += line.length;
   }
   return out;
 }

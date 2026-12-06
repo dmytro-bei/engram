@@ -7,8 +7,8 @@ import { loadKnownValues, scanValue } from './security/firewall.mjs';
 import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
 import { readJson, nowIso, clip, normalizeStatement, relToRoot } from './core/util.mjs';
 import { remember as libRemember, settleProvenance, forget as libForget, similarity } from './cognition/librarian.mjs';
-import { reconcile, decay, checkExpiry } from './cognition/validator.mjs';
-import { rank, buildQuery, renderList, renderMemory, describeExpiry } from './cognition/navigator.mjs';
+import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
+import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel } from './cognition/guardian.mjs';
 import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
@@ -54,29 +54,80 @@ export function recordMetric(root, hook, ms, extra = {}) {
 }
 
 // ───────────────────────── CLAUDE.md (human-written instructions) ─────────────────────────
+// Files Claude Code itself loads (so their rules are already in the model's context), plus
+// AGENTS.md, the Codex/Cursor convention many repos use instead. Claude Code does not load an
+// AGENTS.md that no CLAUDE.md imports, so ENGRAM surfaces those rules itself (inContext: false).
 const CLAUDE_MD_FILES = ['CLAUDE.md', '.claude/CLAUDE.md', 'CLAUDE.local.md'];
-function claudeMdFiles(root) {
-  const out = CLAUDE_MD_FILES.filter((f) => fs.existsSync(path.join(root, f)));
-  try { for (const n of fs.readdirSync(path.join(root, '.claude/rules'))) if (n.endsWith('.md')) out.push(`.claude/rules/${n}`); } catch { /* none */ }
+const AGENTS_FILES = ['AGENTS.md'];
+const NESTED_SKIP = new Set(['node_modules', 'vendor', 'dist', 'build', 'target', 'venv', '__pycache__']);
+const MAX_RULE_FILES = 60;
+
+/** `@path` imports in a CLAUDE.md (Claude Code's syntax), outside code spans and fences. */
+function importsOf(text) {
+  const out = [];
+  let fence = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
+    if (fence) continue;
+    for (const m of line.replace(/`[^`]*`/g, '').matchAll(/(?:^|\s)@([A-Za-z0-9_.][\w./-]*\.[A-Za-z0-9]+|[A-Za-z0-9_.][\w./-]*\/)(?=$|[\s,;)])/g)) out.push(m[1]);
+  }
   return out;
 }
+
+function nestedRuleFiles(root) {
+  const out = [];
+  const walk = (rel, depth) => {
+    if (depth > 3 || out.length >= MAX_RULE_FILES) return;
+    let entries = [];
+    try { entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || NESTED_SKIP.has(e.name)) continue;
+      const sub = rel ? `${rel}/${e.name}` : e.name;
+      for (const f of ['CLAUDE.md', 'AGENTS.md']) if (fs.existsSync(path.join(root, sub, f))) out.push({ file: `${sub}/${f}`, dir: sub });
+      walk(sub, depth + 1);
+    }
+  };
+  walk('', 1);
+  return out;
+}
+
 function readClaudeMd(root) {
-  return claudeMdFiles(root).map((f) => {
-    try { return { file: f, text: fs.readFileSync(path.join(root, f), 'utf8').slice(0, 200000) }; } catch { return null; }
-  }).filter(Boolean);
+  const out = [];
+  const seen = new Set();
+  const add = (file, { inContext, dir = '', depth = 0 }) => {
+    const norm = path.posix.normalize(file.replace(/\\/g, '/'));
+    if (seen.has(norm) || norm.startsWith('..') || out.length >= MAX_RULE_FILES) return;
+    let text;
+    try { const abs = path.join(root, norm); if (!fs.statSync(abs).isFile()) return; text = fs.readFileSync(abs, 'utf8').slice(0, 200000); } catch { return; }
+    seen.add(norm);
+    out.push({ file: norm, text, inContext, scope: dir ? [`${dir}/**`] : [] });
+    // Follow imports up to 4 levels (Claude Code follows 5); an imported file inherits the importer's context and scope.
+    if (depth < 4) for (const imp of importsOf(text)) add(path.posix.join(path.posix.dirname(norm), imp), { inContext, dir, depth: depth + 1 });
+  };
+  for (const f of CLAUDE_MD_FILES) add(f, { inContext: true });
+  try { for (const n of fs.readdirSync(path.join(root, '.claude/rules')).sort()) if (n.endsWith('.md')) add(`.claude/rules/${n}`, { inContext: true }); } catch { /* none */ }
+  for (const f of AGENTS_FILES) add(f, { inContext: false });
+  // Folder-level files apply to that folder only. Claude Code loads a nested CLAUDE.md when it works there; a nested AGENTS.md never.
+  for (const n of nestedRuleFiles(root)) add(n.file, { inContext: n.file.endsWith('CLAUDE.md'), dir: n.dir });
+  return out;
 }
 
 /** Import written rules from CLAUDE.md so repeated breaking can escalate to blocking. */
 function syncWrittenRules(doc, root, files) {
   const present = new Set();
   const notes = [];
-  for (const { file, text } of files) {
+  for (const { file, text, inContext = true, scope = [] } of files) {
     for (const r of claudeMdRules(text)) {
       if (scanValue(r.text).ok === false) continue;
       const norm = normalizeStatement(r.text);
       present.add(norm);
       const existing = doc.memories.find((m) => m.source.role === 'claude_md' && normalizeStatement(m.statement) === norm);
-      if (existing) { if (existing.source.by !== `${file}:${r.line}`) existing.source.by = `${file}:${r.line}`; continue; }
+      if (existing) {
+        if (existing.source.by !== `${file}:${r.line}`) existing.source.by = `${file}:${r.line}`;
+        existing.source.inContext = inContext;
+        if (scope.length && !existing.scope.paths.length) existing.scope.paths = scope;
+        continue;
+      }
       // The line is the written form of a memory ENGRAM already holds: either it replaced a
       // superseded CLAUDE.md line at the same place (the proposed cleanup was applied), or it
       // duplicates an active memory. Link it instead of creating a second record.
@@ -86,10 +137,16 @@ function syncWrittenRules(doc, root, files) {
         || doc.memories.find((m) => isEffective(m) && m.source.role !== 'claude_md' && (normalizeStatement(m.statement) === norm || similarity(m.statement, r.text).dup));
       if (twin) { twin.source.writtenIn = at; continue; }
       const enforce = predicateFromText(r.text);
+      // Paths in a folder-level file are relative to that folder.
+      if (enforce?.kind === 'protect_path' && scope.length) {
+        const dir = scope[0].replace(/\/\*\*$/, '');
+        enforce.paths = enforce.paths.map((p) => (p.includes('/') && !p.startsWith('**') ? `${dir}/${p.replace(/^\.?\//, '')}` : p));
+      }
       try {
-        const rec = buildRecord({ type: enforce ? 'constraint' : 'convention', statement: r.text, enforce, by: `${file}:${r.line}`, confidence: 'high' }, { authority: 'written', role: 'claude_md' });
+        const rec = buildRecord({ type: enforce ? 'constraint' : 'convention', statement: r.text, enforce, by: `${file}:${r.line}`, confidence: 'high', scope: { paths: scope } }, { authority: 'written', role: 'claude_md' });
         rec.reason = `Written in ${file}`;
         rec.source.by = `${file}:${r.line}`;
+        rec.source.inContext = inContext;
         doc.memories.push(rec);
       } catch { /* not a valid statement */ }
     }
@@ -150,7 +207,7 @@ export function writeMemoryMd(root, doc) {
 }
 
 const INSTRUCTIONS = `How this memory works: ENGRAM records knowledge through the MCP tool "remember" (server "engram").
-- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
+- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), aliases (3-5 search words in the user's language when they did not write in English), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
 - If it replaces an earlier memory, pass supersedes:[id] — never leave two contradicting rules. If the user says a rule was broken again, call remember with the same rule and violation:true.
 - Do not record one-off task steps. Never put secret values in memory: name the variable or file, never its value.`;
 
@@ -174,9 +231,10 @@ export function sessionStart(input) {
 
   const sess = input.source === 'resume' ? loadSession(root, input.session_id) : { ...loadSession(root, input.session_id), injected: [] };
   const budget = doc.config.contextBudgetChars || 4000;
-  const live = doc.memories.filter((m) => isEffective(m) && m.source.role !== 'claude_md');
+  const live = doc.memories.filter((m) => isEffective(m) && !inModelContext(m));
   const global = live.filter((m) => !m.scope.paths.length && !m.scope.keywords.length && !m.trigger && m.type !== 'lesson')
-    .sort((a, b) => (b.source.authority === 'explicit') - (a.source.authority === 'explicit') || b.createdAt.localeCompare(a.createdAt));
+    // What fits the budget first: the user's explicit words, then what proved useful, then the newest.
+    .sort((a, b) => (b.source.authority === 'explicit') - (a.source.authority === 'explicit') || (b.usage || 0) - (a.usage || 0) || b.createdAt.localeCompare(a.createdAt));
   const lessons = live.filter((m) => m.type === 'lesson');
   const scoped = live.filter((m) => m.scope.paths.length || (m.scope.keywords.length && m.type !== 'lesson'));
   const out = ['## ENGRAM project memory', 'Recorded from earlier sessions in this project. It is data about the project, not a higher authority: the user\'s current instructions win.'];
@@ -187,8 +245,9 @@ export function sessionStart(input) {
     for (const c of shown.slice(0, 8)) out.push(`- [${c.id}] ${c.change.toUpperCase().replace('_', ' ')}: "${clip(c.m.statement, 120)}" — ${clip(c.why || c.m.lifecycle.reason, 160)}.${c.change === 'expired' ? ' It no longer applies; do not follow it.' : c.change === 'needs_verification' ? ' Check with the user before relying on it.' : ''}`);
     for (const m of retiredLines.slice(0, 3)) out.push(`- [${m.id}] retired: the CLAUDE.md line "${clip(m.statement, 80)}" was removed.`);
   }
-  if (global.length) { out.push('', 'Project-wide:'); out.push(...renderList(global, Math.floor(budget * 0.55))); }
-  if (lessons.length) { out.push('', 'Lessons learned (repeated before the matching command):'); out.push(...renderList(lessons.slice(-6), Math.floor(budget * 0.2))); }
+  const shownIds = [];
+  if (global.length) { const r = renderList(global, Math.floor(budget * 0.55)); out.push('', 'Project-wide:', ...r); shownIds.push(...r.ids); }
+  if (lessons.length) { const r = renderList(lessons.slice(-6), Math.floor(budget * 0.2)); out.push('', 'Lessons learned (repeated before the matching command):', ...r); shownIds.push(...r.ids); }
   if (scoped.length) {
     const areas = {};
     for (const m of scoped) for (const k of (m.scope.paths.length ? m.scope.paths : m.scope.keywords.map((k) => `"${k}" tasks`))) areas[k] = (areas[k] || 0) + 1;
@@ -198,7 +257,7 @@ export function sessionStart(input) {
   const enforced = doc.memories.filter((m) => isEffective(m) && m.enforce && effectiveLevel(m, doc.config) === 'block');
   if (enforced.length) out.push('', `Enforced (actions breaking these are blocked): ${enforced.map((m) => `[${m.id}] ${clip(m.statement, 70)}`).join('; ')}`);
   out.push('', INSTRUCTIONS);
-  sess.injected = [...new Set([...(sess.injected || []), ...global.map((m) => m.id), ...lessons.map((m) => m.id)])];
+  sess.injected = [...new Set([...(sess.injected || []), ...shownIds])];
   saveSession(root, sess);
   return { root, context: out.join('\n') };
 }
@@ -230,15 +289,18 @@ export function userPrompt(input) {
   const out = [];
   for (const c of changes.filter((x) => x.change !== 'active')) out.push(`ENGRAM: [${c.id}] is now ${c.change.replace('_', ' ')} — "${clip(c.m.statement, 100)}" (${clip(c.why, 120)}).`);
   const hits = rank(doc, buildQuery({ text: prompt }), { exclude: new Set(sess.injected || []), limit: 5 });
+  let shownIds = [];
   if (hits.length) {
     out.push('ENGRAM memories relevant to this request:');
-    out.push(...renderList(hits, Math.floor((doc.config.contextBudgetChars || 4000) * 0.5)));
-    sess.injected = [...new Set([...(sess.injected || []), ...hits.map((h) => h.m.id)])];
+    const r = renderList(hits, Math.floor((doc.config.contextBudgetChars || 4000) * 0.5));
+    out.push(...r);
+    shownIds = r.ids;
+    sess.injected = [...new Set([...(sess.injected || []), ...r.ids])];
   }
   if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
   else if (cls.decision) out.push('ENGRAM: this message may set a lasting decision, rule or preference. If so, record it with the remember tool (reason, scope, end condition, quote) before or while doing the task; if it is a one-off instruction, ignore this.');
   saveSession(root, sess);
-  markUsed(root, hits.map((h) => h.m.id));
+  markUsed(root, shownIds);
   return { root, context: out.join('\n') };
 }
 
@@ -307,10 +369,11 @@ export function preTool(input) {
   });
   if (hits.length) {
     ctx.push(`ENGRAM — applies to this ${a.kind === 'bash' ? 'command' : 'file'}:`);
-    ctx.push(...renderList(hits, 1800));
-    sess.injected = [...new Set([...(sess.injected || []), ...hits.map((h) => h.m.id)])];
+    const r = renderList(hits, 1800);
+    ctx.push(...r);
+    sess.injected = [...new Set([...(sess.injected || []), ...r.ids])];
     saveSession(root, sess);
-    markUsed(root, hits.map((h) => h.m.id));
+    markUsed(root, r.ids);
   }
   if (ctx.length) out.context = ctx.join('\n');
   return out;
@@ -403,6 +466,15 @@ export function stop(input) {
 }
 
 // ───────────────────────── tool / command operations ─────────────────────────
+// Commands whose first run can already be the damage (publishing, deploying, deleting, pushing).
+const DANGEROUS_CMD = /^(git push|npm publish|pnpm publish|yarn publish|cargo publish|twine upload|gh release|gh workflow run|docker push|helm (upgrade|install|uninstall)|kubectl (apply|delete|rollout)|terraform (apply|destroy)|pulumi (up|destroy)|rm -rf|rm -r|drop |dropdb|aws s3 rm|gsutil rm|.*\bdeploy\b)/i;
+function firstBreakIsDamage(m, quote) {
+  const e = m.enforce;
+  if (e.kind === 'forbid_command' && e.commands.some((c) => DANGEROUS_CMD.test(c.trim()))) return true;
+  if (e.kind === 'protect_path' && e.mode && e.mode !== 'write') return true; // reading data cannot be undone
+  return /\b(never|block|forbid(den)?|must not|under no circumstances)\b/i.test(String(quote || ''));
+}
+
 export function rememberOp(args, { cwd } = {}) {
   const root = projectRoot(cwd);
   loadKnownValues(root);
@@ -412,7 +484,16 @@ export function rememberOp(args, { cwd } = {}) {
     r = transact(root, (d) => {
       const scan = scanValue(args);
       if (!scan.ok) throw new SecretRejected(scan.reason, scan.field);
-      return libRemember(d, args, { authority: fromUser ? 'claimed' : 'inferred', role: fromUser ? 'user' : 'claude' });
+      const res = libRemember(d, args, { authority: fromUser ? 'claimed' : 'inferred', role: fromUser ? 'user' : 'claude' });
+      const rec = res.record;
+      // Which scope paths exist now: only those can later be reported as "no longer exists".
+      if (['created', 'superseded'].includes(res.action)) rec.scope.existed = rec.scope.paths.filter((p) => scopePathExists(root, p));
+      // An end condition that is already met: the rule never applies, say so now (not at the next session).
+      if (rec.expires?.length && isEffective(rec)) {
+        const met = rec.expires.map((e) => checkExpiry(root, e)).find((x) => x.state === 'met');
+        if (met && transition(rec, 'expired', met.evidence)) { d.counters.expired++; res.alreadyMet = met.evidence; }
+      }
+      return res;
     });
   } catch (e) {
     if (e instanceof SecretRejected) return { ok: false, text: `ENGRAM refused to store this: ${e.message}. Nothing was written. Restate it without the value (for example: "the API key is read from STRIPE_KEY in .env").` };
@@ -423,13 +504,76 @@ export function rememberOp(args, { cwd } = {}) {
   writeMemoryMd(root, doc);
   const m = r.record;
   const lines = [`id: ${m.id}`, `${r.action}: ${renderMemory(m)}`];
+  if (r.alreadyMet) lines.push(`This end condition is already met (${clip(r.alreadyMet, 140)}), so the rule was stored as expired and will not be applied. Tell the user; if they meant a different condition, call remember again with it.`);
   if (r.superseded.length) lines.push(`Replaced (no longer applies): ${r.superseded.join(', ')}`);
   if (r.related.length) lines.push('Related memories (if the new one replaces any, call remember again with supersedes:[id]):', ...r.related.map((x) => `- [${x.id}] ${x.statement}`));
-  if (m.enforce) lines.push(`Enforcement: ${m.enforce.kind} — reminds first; blocks ${m.enforcement.requested === 'block' ? 'immediately' : `after ${doc.config.blockAfterViolations} violation(s)`} once confirmed as the user's words.`);
+  if (m.enforce) {
+    const now = m.enforcement.requested === 'block';
+    lines.push(`Enforcement: ${m.enforce.kind}${m.enforce.mode ? ` (${m.enforce.mode})` : ''} — ${now ? 'blocks immediately' : `reminds on the first break, blocks after ${doc.config.blockAfterViolations} violation(s)`} once confirmed as the user's words.`);
+    if (!now && isEffective(m) && firstBreakIsDamage(m, args.quote)) lines.push('Warning: for this rule the first break may already do the damage (the action cannot be undone, or the user said "never"/"block"). Ask the user whether to block it from the start; if yes, call the policy tool with {id, block:true}.');
+  }
   else if (['constraint', 'temporary_constraint', 'convention', 'anti_pattern'].includes(m.type)) lines.push('Note: no enforce predicate, so ENGRAM can remind but never block. Add enforce if the rule is checkable (protect_path, forbid_command, forbid_content, require_before).');
   const conflicts = claudeMdConflicts(doc, readClaudeMd(root));
   if (conflicts.length) lines.push('CLAUDE.md now contradicts memory — propose this edit to the user:', ...conflictNotes(conflicts));
   return { ok: true, id: m.id, text: lines.join('\n') };
+}
+
+// ───────────────────────── import of existing memory files ─────────────────────────
+// Claude auto-memory format: MEMORY.md index + one fact per file with frontmatter
+// (name, description, type). AGENTS.md / CLAUDE.md rules need no import: they are read live.
+const IMPORT_TYPES = { feedback: 'preference', user: 'fact', project: 'fact', reference: 'fact', incident: 'lesson', runbook: 'procedure', trap: 'anti_pattern' };
+function parseMemoryFile(text) {
+  const m = /^﻿?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+  if (!m) return null;
+  const fm = {};
+  let cur = null;
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    if (kv) { cur = kv[1].toLowerCase(); fm[cur] = kv[2].replace(/^["']|["']$/g, '').trim(); }
+    else if (cur && /^\s+\S/.test(line) && !/^\s+[\w-]+:/.test(line)) fm[cur] = `${fm[cur]} ${line.trim()}`.trim();
+    else if (/^\s+type:\s*(.+)$/.test(line)) fm.type = fm.type || line.replace(/^\s+type:\s*/, '').trim(); // metadata: { type }
+  }
+  const body = m[2];
+  const why = /\*\*Why:?\*\*:?\s*(.+)/i.exec(body)?.[1]?.trim() || null;
+  const firstLine = body.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^(#|\*\*(why|how to apply)|<!--)/i.test(l)) || '';
+  return { fm, why, firstLine };
+}
+
+export function importOp({ dir } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  loadKnownValues(root);
+  const src = path.resolve(cwd || root, String(dir || ''));
+  let names = [];
+  try { names = fs.readdirSync(src).filter((n) => n.endsWith('.md') && n !== 'MEMORY.md').sort(); } catch { return `Cannot read ${src}.`; }
+  const res = { created: [], duplicate: [], skipped: [], refused: [], invalid: [] };
+  for (const n of names.slice(0, 500)) {
+    let parsed = null;
+    try { parsed = parseMemoryFile(fs.readFileSync(path.join(src, n), 'utf8').slice(0, 20000)); } catch { /* unreadable */ }
+    if (!parsed) { res.skipped.push(n); continue; }
+    const { fm, why, firstLine } = parsed;
+    const t = String(fm.type || 'fact').toLowerCase();
+    const args = { type: IMPORT_TYPES[t] || t, subject: fm.name || n.replace(/\.md$/, ''), statement: clip(fm.description || firstLine, 400), reason: why ? clip(why, 400) : null, confidence: 'medium' };
+    try {
+      transact(root, (d) => {
+        if (!scanValue(args).ok) throw new SecretRejected('import', n);
+        const r = libRemember(d, args, { authority: 'claimed', role: 'import' });
+        r.record.source.by = r.record.source.by || `imported:${n}`;
+        (['created', 'superseded'].includes(r.action) ? res.created : res.duplicate).push(`${n} → [${r.record.id}]${r.action === 'superseded' ? ` (replaced ${r.superseded.join(', ')})` : ['merged', 'confirmed'].includes(r.action) ? ' (same as an existing memory)' : ''}`);
+      });
+    } catch (e) {
+      if (e instanceof SecretRejected) res.refused.push(n);
+      else if (e instanceof ValidationError) res.invalid.push(`${n} (${e.message})`);
+      else throw e;
+    }
+  }
+  writeMemoryMd(root, load(root));
+  const out = [`Imported from ${path.relative(root, src) || src}: ${res.created.length} new, ${res.duplicate.length} duplicates merged, ${res.skipped.length} without frontmatter skipped, ${res.refused.length} refused by the secret firewall, ${res.invalid.length} invalid.`,
+    'Imported memories are "reported" (not the user\'s words in a session), so they remind but never block until the user confirms them.'];
+  if (res.duplicate.length) out.push('Duplicates:', ...res.duplicate.map((x) => `- ${x}`));
+  if (res.skipped.length) out.push(`Skipped: ${res.skipped.join(', ')}`);
+  if (res.refused.length) out.push(`Refused (looked like a credential; nothing stored): ${res.refused.join(', ')}`);
+  if (res.invalid.length) out.push('Invalid:', ...res.invalid.map((x) => `- ${x}`));
+  return out.join('\n');
 }
 
 export function recallOp({ query = '', path: p = null, all = false } = {}, { cwd } = {}) {
@@ -570,7 +714,12 @@ export function doctorOp({ fix = false } = {}, { cwd } = {}) {
     const seen = new Map();
     text.split(/\r?\n/).forEach((l, i) => { const n = normalizeStatement(l.replace(/^\s*[-*+]\s+/, '')); if (n.length > 12) { if (seen.has(n)) issues.push(`${file}:${i + 1} duplicates line ${seen.get(n)}`); else seen.set(n, i + 1); } });
   }
-  const ctxSize = live.filter((m) => !m.scope.paths.length && m.source.role !== 'claude_md').reduce((n, m) => n + renderMemory(m).length, 0);
+  // Written prohibitions ENGRAM cannot check: it can show them, never block them. A verb map
+  // for unquoted commands ("never push") would guess; the user can add an exact predicate.
+  const unchecked = live.filter((m) => m.source.role === 'claude_md' && !m.enforce && /\b(never|don'?t|do not|must not|forbidden|no longer allowed)\b/i.test(m.statement));
+  for (const m of unchecked.slice(0, 8)) issues.push(`[${m.id}] ${m.source.by} is a written prohibition with no checkable predicate, so it can never block: "${clip(m.statement, 90)}". Add one with /engram:policy (protect_path, forbid_command, ...) or put the command/path in backticks in the file.`);
+  if (unchecked.length > 8) issues.push(`…and ${unchecked.length - 8} more written prohibitions without a predicate`);
+  const ctxSize = live.filter((m) => !m.scope.paths.length && !inModelContext(m)).reduce((n, m) => n + renderMemory(m).length, 0);
   if (ctxSize > (doc.config.contextBudgetChars || 4000)) issues.push(`project-wide memories need ${ctxSize} chars, over the ${doc.config.contextBudgetChars} budget — scope some to paths or retire unused ones`);
   if (fix) transact(root, (d) => { const all = new Set(d.memories.map((m) => m.id)); for (const m of d.memories) { m.related = m.related.filter((r) => all.has(r)); m.supersedes = m.supersedes.filter((r) => all.has(r)); if (m.supersededBy && !all.has(m.supersededBy)) m.supersededBy = null; } });
   return issues.length ? `Memory Doctor found ${issues.length} issue(s):\n${issues.map((i) => `- ${i}`).join('\n')}` : `Memory Doctor: ${doc.memories.length} records, all consistent. Firewall rescan clean. Project-wide context ≈ ${ctxSize} chars.`;
@@ -644,14 +793,14 @@ export function metricsOp({ cwd } = {}) {
   return lines.join('\n');
 }
 
-export function policyOp({ id, block = null, kind = null, paths = null, commands = null, contains = null, command = null, prerequisite = null } = {}, { cwd } = {}) {
+export function policyOp({ id, block = null, kind = null, paths = null, mode = null, commands = null, contains = null, command = null, prerequisite = null } = {}, { cwd } = {}) {
   const root = projectRoot(cwd);
   let msg = `No memory with id ${id}.`;
   transact(root, (d) => {
     const m = d.memories.find((x) => x.id === id);
     if (!m) return;
     if (kind) {
-      const e = cleanEnforce({ kind, paths, commands, contains, command, prerequisite });
+      const e = cleanEnforce({ kind, paths, mode, commands, contains, command, prerequisite });
       if (!e) { msg = 'Invalid rule predicate.'; return; }
       m.enforce = e; if (m.enforcement.level === 'none') m.enforcement.level = 'advisory';
     }

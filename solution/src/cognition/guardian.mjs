@@ -3,14 +3,15 @@
 // validated predicate kinds (schema.cleanEnforce), evaluated by fixed functions.
 import { relToRoot, matchesAny, escapeRe } from '../core/util.mjs';
 import path from 'node:path';
-import { writeTargets, runsCommand, commands, cdDirs } from '../core/shell.mjs';
+import { writeTargets, readTargets, runsCommand, commands, cdDirs } from '../core/shell.mjs';
 import { isEffective } from '../core/schema.mjs';
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 /** Normalize a tool call into the facts policies look at. */
 export function describeAction(root, toolName, input = {}) {
-  const a = { tool: toolName, kind: 'other', paths: [], rawPaths: [], content: '', command: null };
+  const a = { tool: toolName, kind: 'other', paths: [], rawPaths: [], readPaths: [], content: '', command: null };
+  let rawReads = [];
   if (FILE_TOOLS.has(toolName)) {
     a.kind = 'write';
     const p = input.file_path || input.notebook_path || input.path;
@@ -23,18 +24,19 @@ export function describeAction(root, toolName, input = {}) {
     a.kind = 'bash';
     a.command = String(input.command || '');
     a.rawPaths = writeTargets(a.command);
+    rawReads = readTargets(a.command);
     // `cd sub && echo x > ../file`: also resolve relative targets against every cd'd directory.
     const dirs = cdDirs(a.command);
-    if (dirs.length) {
-      const extra = [];
-      for (const t of a.rawPaths) if (!path.isAbsolute(t)) for (const d of dirs) extra.push(path.join(path.resolve(root, d), t));
-      a.rawPaths.push(...extra);
-    }
-  } else if (toolName === 'Read') {
+    const withDirs = (list) => { const extra = []; for (const t of list) if (!path.isAbsolute(t)) for (const d of dirs) extra.push(path.join(path.resolve(root, d), t)); return [...list, ...extra]; };
+    if (dirs.length) { a.rawPaths = withDirs(a.rawPaths); rawReads = withDirs(rawReads); }
+  } else if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
     a.kind = 'read';
-    if (input.file_path) a.rawPaths.push(String(input.file_path));
+    const p = input.file_path || input.path;
+    if (p) a.rawPaths.push(String(p));
   }
-  a.paths = a.rawPaths.map((p) => relToRoot(root, p)).filter((p) => p != null && p !== '');
+  const rel = (list) => list.map((p) => relToRoot(root, p)).filter((p) => p != null && p !== '');
+  a.paths = rel(a.rawPaths);
+  a.readPaths = a.kind === 'read' ? a.paths : rel(rawReads);
   return a;
 }
 
@@ -48,9 +50,17 @@ export function predicateMatch(m, a, session = {}) {
   if (!e) return null;
   switch (e.kind) {
     case 'protect_path': {
-      if (a.kind !== 'write' && a.kind !== 'bash') return null;
-      const hit = a.paths.find((p) => matchesAny(p, e.paths));
-      return hit ? `${a.kind === 'bash' ? 'command writes to' : 'modifies'} ${hit}, which is protected (${e.paths.join(', ')})` : null;
+      const mode = e.mode || 'write';
+      if (mode !== 'read' && (a.kind === 'write' || a.kind === 'bash')) {
+        const hit = a.paths.find((p) => matchesAny(p, e.paths));
+        if (hit) return `${a.kind === 'bash' ? 'command writes to' : 'modifies'} ${hit}, which is protected (${e.paths.join(', ')})`;
+      }
+      if (mode !== 'write') {
+        // A folder itself (Grep/Glob over "data") is inside a protected "data/**".
+        const hit = a.readPaths.find((p) => matchesAny(p, e.paths) || matchesAny(`${p}/x`, e.paths));
+        if (hit) return `${a.kind === 'bash' ? 'command reads' : 'reads'} ${hit}, which must not be read (${e.paths.join(', ')})`;
+      }
+      return null;
     }
     case 'forbid_command': {
       if (a.kind !== 'bash') return null;

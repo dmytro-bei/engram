@@ -9,10 +9,18 @@ export function newId(prefix = 'mem') {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 }
 
+/** On Windows, Git Bash (`/c/Users/...`), Cygwin (`/cygdrive/c/...`) and WSL (`/mnt/c/...`) spell
+ *  drive paths differently; map them to `C:/...` so they resolve inside the project. */
+export function nativeDrivePath(p, platform = process.platform) {
+  if (platform !== 'win32') return p;
+  const m = /^(?:\/mnt|\/cygdrive)?\/([a-zA-Z])(\/.*)?$/.exec(p);
+  return m ? `${m[1].toUpperCase()}:${m[2] || '/'}` : p;
+}
+
 /** Forward-slash path relative to root; '' for the root itself; null if outside. */
 export function relToRoot(root, p) {
   if (!p) return null;
-  const abs = path.resolve(root, String(p));
+  const abs = path.resolve(root, nativeDrivePath(String(p)));
   let real = abs;
   // Resolve symlinks of the deepest existing ancestor so a symlink cannot hide a protected target.
   try {
@@ -76,14 +84,29 @@ export function stem(w) {
 
 export function tokenize(text, { keepStop = false } = {}) {
   const out = [];
-  for (const raw of String(text || '').toLowerCase().split(/[^a-z0-9_@.-]+/)) {
+  for (const raw of String(text || '').toLowerCase().split(/[^\p{L}\p{N}_@.-]+/u)) {
     for (const part of raw.split(/[._-]+/)) {
       if (part.length < 2) continue;
+      if (/[Ѐ-ӿ]/.test(part)) { out.push(...cyrillicForms(part)); continue; }
+      if (!/^[a-z0-9@]+$/.test(part)) { out.push(part); continue; } // other scripts: as written
       if (!keepStop && STOP.has(part)) continue;
       out.push(stem(part));
     }
   }
   return out;
+}
+
+// Cyrillic (Ukrainian/Russian): a 5-letter prefix absorbs most inflection ("пошук", "пошуку", "пошуком"),
+// and a Latin transliteration lets borrowed tech words meet their English form ("постгрес" -> "postgres").
+const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', ґ: 'g', д: 'd', е: 'e', є: 'ie', ё: 'e', ж: 'zh', з: 'z', и: 'i', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n',
+  о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'iu', я: 'ia', "'": '' };
+const CYR_STOP = new Set(['це', 'що', 'як', 'для', 'та', 'або', 'але', 'не', 'на', 'по', 'до', 'від', 'ми', 'ти', 'він', 'вона', 'вони', 'мені', 'треба', 'будь', 'ласка', 'это', 'что', 'как', 'для', 'или', 'но', 'мы', 'ты', 'он', 'она', 'они', 'мне', 'надо', 'пожалуйста', 'чтобы', 'щоб']);
+function cyrillicForms(w) {
+  if (CYR_STOP.has(w)) return [];
+  const forms = [w.length > 5 ? w.slice(0, 5) : w];
+  const lat = [...w].map((ch) => CYR[ch] ?? ch).join('');
+  if (/^[a-z0-9]+$/.test(lat) && lat.length >= 3) forms.push(stem(lat));
+  return forms;
 }
 
 export function jaccard(a, b) {

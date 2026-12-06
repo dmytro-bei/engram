@@ -78,17 +78,37 @@ export function verifyFromUser(texts, quote, statement) {
 }
 
 /** Rule-like lines in CLAUDE.md files (human-written instructions). */
+// A list item or paragraph is one logical rule even when it wraps over several lines:
+// "6. **Commit** locally.\n   **Never run `git push`** — the user pushes." is a single item.
+const RULE_KEYWORDS = /\b(never|don'?t|do not|must not|always|only|avoid|leave .* alone|no )\b/i;
+const RULE_VERBS = /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format)\b/i;
+const isRule = (t) => RULE_KEYWORDS.test(t) || RULE_VERBS.test(t);
+const plain = (t) => t.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/\s+/g, ' ').trim();
+
 export function claudeMdRules(text) {
-  const out = [];
-  let inMarker = false;
+  const blocks = []; // { line, text, bullet }
+  let cur = null, inMarker = false, fence = false;
+  const flush = () => { if (cur) blocks.push(cur); cur = null; };
   text.split(/\r?\n/).forEach((line, i) => {
-    if (/<!--\s*DO NOT EDIT\s*-->/.test(line)) { inMarker = !inMarker; return; }
-    const m = /^\s*(?:[-*+]|\d+\.)\s+(.{8,300})$/.exec(line) || /^([A-Z].{8,300})$/.exec(line.trim());
-    if (!m) return;
-    const t = m[1].trim();
-    if (/\b(never|don'?t|do not|must not|always|only|avoid|leave .* alone|no )\b/i.test(t)
-      || /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format)\b/i.test(t)) out.push({ line: i + 1, text: t });
+    if (/<!--\s*DO NOT EDIT\s*-->/.test(line)) { flush(); inMarker = !inMarker; return; }
+    if (/^\s*(```|~~~)/.test(line)) { flush(); fence = !fence; return; }
+    if (fence || inMarker) return;
+    if (!line.trim() || /^\s*(#|\||<|>|---)/.test(line)) { flush(); return; }
+    const bullet = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    if (bullet) { flush(); cur = { line: i + 1, text: bullet[1], bullet: true }; return; }
+    if (cur) { cur.text += ` ${line.trim()}`; return; } // continuation (indented or lazy)
+    cur = { line: i + 1, text: line.trim(), bullet: false };
   });
+  flush();
+  const out = [];
+  for (const b of blocks) {
+    const t = plain(b.text);
+    if (t.length < 8) continue;
+    if (!b.bullet && !/^[A-Z`]/.test(t)) continue;
+    if (t.length <= 300) { if (isRule(t)) out.push({ line: b.line, text: t }); continue; }
+    // A long paragraph: keep the sentences that state a rule.
+    for (const s of t.split(/(?<=[.!?])\s+(?=[A-Z`*])/)) if (s.length >= 8 && s.length <= 300 && isRule(s)) out.push({ line: b.line, text: s });
+  }
   return out;
 }
 
@@ -96,9 +116,11 @@ export function claudeMdRules(text) {
 export function predicateFromText(t) {
   const code = [...t.matchAll(/`([^`]{1,120})`/g)].map((m) => m[1]);
   if (!code.length) return null;
-  if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(edit|modify|change|touch|write|delete|commit to)\b/i.test(t)) {
+  const writes = /\b(never|don'?t|do not|must not|no)\b[^.]*\b(edit|modify|change|touch|write|delete|commit to)\b/i.test(t);
+  const reads = /\b(never|don'?t|do not|must not|no)\b[^.]*\b(read|open|view|access|look at|cat|query|copy)\b/i.test(t);
+  if (writes || reads) {
     const paths = code.filter((c) => /[/.*]/.test(c) && !/\s/.test(c));
-    if (paths.length) return { kind: 'protect_path', paths };
+    if (paths.length) return { kind: 'protect_path', paths, ...(reads ? { mode: writes ? 'any' : 'read' } : {}) };
   }
   if (/\b(never|don'?t|do not|must not|no)\b[^.]*\b(run|use|call|execute|invoke)\b/i.test(t)) {
     const cmds = code.filter((c) => /^[a-z][\w.-]*( [\w:./@=-]+){0,3}$/.test(c));

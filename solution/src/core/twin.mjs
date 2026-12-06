@@ -7,7 +7,8 @@ import { readJson } from './util.mjs';
 import { currentBranch, defaultBranch, isRepo } from './git.mjs';
 
 const LANG = { ts: 'TypeScript', tsx: 'TypeScript', js: 'JavaScript', jsx: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', py: 'Python', go: 'Go', rs: 'Rust',
-  rb: 'Ruby', java: 'Java', kt: 'Kotlin', cs: 'C#', php: 'PHP', swift: 'Swift', c: 'C', cpp: 'C++', vue: 'Vue', svelte: 'Svelte', scala: 'Scala', ex: 'Elixir' };
+  rb: 'Ruby', java: 'Java', kt: 'Kotlin', cs: 'C#', php: 'PHP', swift: 'Swift', c: 'C', cpp: 'C++', vue: 'Vue', svelte: 'Svelte', scala: 'Scala', ex: 'Elixir',
+  md: 'Docs', mdx: 'Docs', rst: 'Docs', adoc: 'Docs', txt: 'Docs' };
 
 export function buildTwin(root) {
   const t = { languages: [], packageManager: null, frameworks: [], testCommand: null, testFramework: null, topDirs: [], git: null, evidence: [] };
@@ -25,6 +26,12 @@ export function buildTwin(root) {
     }
   };
   walk('', 0);
+  // Docs never count as a language; when they outnumber code, the repo is a documentation /
+  // knowledge base and the code in it is scripts (a few .py files do not make "a Python project").
+  const docs = counts.Docs || 0;
+  delete counts.Docs;
+  const code = Object.values(counts).reduce((a, b) => a + b, 0);
+  t.docsDominant = docs > 2 * code && docs >= 10;
   t.languages = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([l]) => l);
   t.topDirs = t.topDirs.slice(0, 15);
   const has = (f) => fs.existsSync(path.join(root, f));
@@ -50,7 +57,8 @@ export function buildTwin(root) {
 
 export function twinLine(t) {
   const parts = [];
-  if (t.languages.length) parts.push(t.languages.join('/'));
+  if (t.docsDominant) parts.push(`mostly documentation (Markdown)${t.languages.length ? `, scripts in ${t.languages.join('/')}` : ''}`);
+  else if (t.languages.length) parts.push(t.languages.join('/'));
   if (t.packageManager) parts.push(`package manager: ${t.packageManager}`);
   if (t.frameworks.length) parts.push(t.frameworks.join(', '));
   if (t.testFramework || t.testCommand) parts.push(`tests: ${[t.testFramework, t.testCommand].filter(Boolean).join(' / ')}`);

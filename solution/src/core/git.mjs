@@ -68,6 +68,11 @@ export function branchMerged(root, branch, into) {
 
 const renameCache = new Map();
 /** Where did a removed path go? Looks for a rename in recent history (one git call per process). */
+/** Was this path ever committed (so a missing path was deleted or moved, not just never created)? */
+export function everTracked(root, relPath) {
+  return !!git(root, ['log', '--all', '-1', '--format=%h', '--', relPath], 3000);
+}
+
 export function renamedTo(root, relPath) {
   if (!renameCache.has(root)) {
     // No pathspec: limiting to the old path would hide the new side of the rename.

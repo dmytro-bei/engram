@@ -37,6 +37,26 @@ test('S1b Stop hook nudges once when a decision was not recorded', () => {
   assert.equal(hook(dir, 'Stop', { session_id: 'A' }).json, null, 'ordinary prompts are not nagged');
 });
 
+test('S1c memories cut by the SessionStart budget still surface for a matching prompt', async () => {
+  // Field test P1: everything global was marked "shown" although only what fit the budget was rendered.
+  const dir = tmpProject();
+  const E = await engine(dir);
+  const topics = ['invoices', 'shipping labels', 'warehouse slots', 'courier webhooks', 'tax rounding', 'coupon stacking', 'gift wrapping', 'loyalty points',
+    'fraud scoring', 'currency display', 'refund approvals', 'parcel tracking', 'address validation', 'stock reservation', 'backorder emails',
+    'price rules', 'supplier feeds', 'return windows', 'packing slips', 'order archiving', 'cart expiry', 'vat numbers', 'payment retries', 'pick lists'];
+  for (const t of topics) E.rememberOp({ type: 'fact', subject: t.replace(/ /g, '-'), statement: `The ${t} module is owned by the fulfilment squad and documented in its own handbook page`, reason: `Ownership of ${t} was agreed in the planning review` }, { cwd: dir });
+  const ctx = start(dir, 'B');
+  const cut = topics.filter((t) => !ctx.includes(`The ${t} module`));
+  assert.ok(cut.length > 3, `the budget must cut some memories for this test (cut ${cut.length})`);
+  assert.match(ctx, /more, brought up when a request matches them/);
+  const hidden = cut[cut.length - 1];
+  const reply = ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'B', prompt: `who owns the ${hidden} module?` }));
+  assert.match(reply, new RegExp(`The ${hidden} module`), 'a memory the budget cut is retrievable later in the same session');
+  const shown = topics.find((t) => ctx.includes(`The ${t} module`));
+  const again = ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'B', prompt: `who owns the ${shown} module?` }));
+  assert.doesNotMatch(again, new RegExp(`The ${shown} module`), 'what SessionStart did render is not repeated');
+});
+
 test('S2 temporary rule ends when its git condition is met', async () => {
   const dir = tmpProject({ files: { 'web/billing/page.tsx': 'export {}\n' } });
   git(dir, 'checkout', '-q', '-b', 'feature/redesign'); git(dir, 'commit', '-q', '--allow-empty', '-m', 'wip'); git(dir, 'checkout', '-q', 'main');
@@ -160,6 +180,81 @@ test('S6c written CLAUDE.md rule escalates to blocking when broken repeatedly', 
   const f = path.join(dir, 'src/generated/api.ts');
   assert.equal(decisionOf(pre(dir, 'A', 'Write', { file_path: f, content: 'x' })), 'allow');
   assert.equal(decisionOf(pre(dir, 'A', 'Write', { file_path: f, content: 'x' })), 'deny');
+});
+
+test('S6d rules in AGENTS.md, @imports and folder-level AGENTS.md are read (field test P2)', async () => {
+  const dir = tmpProject({ files: {
+    'CLAUDE.md': '# Project\nSee @docs/agent-rules.md for team rules.\n',
+    'docs/agent-rules.md': '# Team rules\n- Never edit `vendor/` by hand.\n',
+    'AGENTS.md': '# Agents\n- Never run `npm publish` from a laptop.\n',
+    'billing/AGENTS.md': '# Billing\n- Never edit `ledger/` files directly, use the ledger CLI.\n',
+    'vendor/lib.js': '//v\n', 'billing/ledger/2026.csv': 'a\n', 'ledger/notes.md': 'n\n',
+  } });
+  const ctx = start(dir, 'A');
+  const E = await engine(dir);
+  const written = E.load(dir).memories.filter((m) => m.source.role === 'claude_md');
+  const by = (s) => written.find((m) => m.statement.includes(s));
+  assert.equal(by('vendor/').source.by, 'docs/agent-rules.md:2', 'followed the @import');
+  assert.equal(by('vendor/').source.inContext, true, 'Claude Code loads imports itself');
+  assert.equal(by('npm publish').source.inContext, false, 'a root AGENTS.md that no CLAUDE.md imports is not in the model context');
+  assert.match(ctx, /Never run `npm publish` from a laptop/, 'so ENGRAM shows it');
+  assert.doesNotMatch(ctx, /Never edit `vendor\/` by hand/, 'imported CLAUDE.md rules are not repeated');
+  const ledger = by('ledger/');
+  assert.deepEqual(ledger.scope.paths, ['billing/**']);
+  assert.deepEqual(ledger.enforce.paths, ['billing/ledger/'], 'folder-level paths are relative to that folder');
+  const w = (f) => decisionOf(pre(dir, 'A', 'Write', { file_path: path.join(dir, f), content: 'x' }));
+  assert.equal(w('ledger/notes.md'), 'allow');
+  assert.equal(w('billing/ledger/2026.csv'), 'allow'); // first break: reminder
+  assert.equal(w('billing/ledger/2026.csv'), 'deny');
+  assert.equal(decisionOf(pre(dir, 'A', 'Bash', { command: 'pwsh -c "npm publish"' })), 'allow');
+  assert.equal(decisionOf(pre(dir, 'A', 'Bash', { command: 'cmd /c npm publish' })), 'deny');
+});
+
+test('S6e "never read" rules cover Read, Grep and read-like shell commands; dangerous rules suggest blocking (P6, P8)', async () => {
+  const dir = tmpProject({ files: { 'data/customers.sqlite': 'x', 'data/export.csv': 'a,b\n', 'src/app.js': '//\n' } });
+  const said = 'never read anything under data/, it is real customer data';
+  const r = await rememberAsClaude(dir, { type: 'constraint', subject: 'customer-data', statement: 'Never read files under data/', reason: 'Real customer data', quote: said, enforce: { kind: 'protect_path', paths: ['data/**'], mode: 'read' } }, [said]);
+  assert.match(r.text, /protect_path \(read\)/);
+  assert.match(r.text, /first break may already do the damage.*block:true/s, 'P8: suggests blocking from the start');
+  start(dir, 'A');
+  assert.equal(decisionOf(pre(dir, 'A', 'Read', { file_path: path.join(dir, 'data/export.csv') })), 'allow', 'first break reminds');
+  for (const [tool, input] of [
+    ['Read', { file_path: path.join(dir, 'data/export.csv') }],
+    ['Grep', { pattern: 'gmail', path: 'data' }],
+    ['Bash', { command: 'sqlite3 data/customers.sqlite "select * from c"' }],
+    ['Bash', { command: 'head -n 5 data/export.csv' }],
+    ['Bash', { command: 'grep -i gmail data/export.csv' }],
+    ['Bash', { command: 'cp data/export.csv /tmp/x.csv' }],
+    ['Bash', { command: 'cd data && cat export.csv' }],
+  ]) assert.equal(decisionOf(pre(dir, 'A', tool, input)), 'deny', `${tool} ${JSON.stringify(input)}`);
+  assert.equal(decisionOf(pre(dir, 'A', 'Bash', { command: 'cat src/app.js && grep data src/app.js' })), 'allow');
+  assert.equal(decisionOf(pre(dir, 'A', 'Write', { file_path: path.join(dir, 'data/new.csv'), content: 'x' })), 'allow', 'read mode does not forbid writing');
+  const said2 = 'we push to main ourselves after review';
+  const r2 = await rememberAsClaude(dir, { type: 'constraint', subject: 'push', statement: 'Do not run git push origin main', quote: said2, enforce: { kind: 'forbid_command', commands: ['git push origin main'] } }, [said2]);
+  assert.match(r2.text, /first break may already do the damage/, 'push to a branch is a dangerous command');
+  const r3 = await rememberAsClaude(dir, { type: 'convention', subject: 'lint', statement: 'Do not run eslint --fix on vendor code', quote: 'please skip eslint --fix on vendor code', enforce: { kind: 'forbid_command', commands: ['eslint --fix vendor'] } }, ['please skip eslint --fix on vendor code']);
+  assert.doesNotMatch(r3.text, /first break may already do the damage/);
+});
+
+test('S2c a rule whose end condition is already met is reported, not applied (P11); missing scope paths (P12)', async () => {
+  const dir = tmpProject({ files: { 'web/cart/page.tsx': 'export {}\n', 'web/old/legacy.tsx': '//\n' } });
+  git(dir, 'checkout', '-q', '-b', 'feature/cart'); git(dir, 'commit', '-q', '--allow-empty', '-m', 'wip'); git(dir, 'checkout', '-q', 'main');
+  git(dir, 'merge', '-q', '--no-ff', 'feature/cart', '-m', 'merge cart');
+  const E = await engine(dir);
+  const r = E.rememberOp({ type: 'temporary_constraint', subject: 'cart-freeze', statement: 'Do not modify web/cart until feature/cart is merged', scope: { paths: ['web/cart/**'] }, expires: [{ kind: 'branch_merged', branch: 'feature/cart' }] }, { cwd: dir });
+  assert.match(r.text, /end condition is already met/);
+  assert.equal(E.load(dir).memories.find((m) => m.id === r.id).lifecycle.state, 'expired');
+  // A folder that does not exist yet (runtime data, gitignored) is not "no longer exists".
+  const a = E.rememberOp({ type: 'constraint', subject: 'runtime', statement: 'Never commit files from var/uploads', scope: { paths: ['var/uploads/**'] } }, { cwd: dir });
+  // A folder that existed when the rule was recorded and was then deleted is.
+  const b = E.rememberOp({ type: 'fact', subject: 'legacy', statement: 'The legacy screens live in web/old', scope: { paths: ['web/old/**'] } }, { cwd: dir });
+  fs.rmSync(path.join(dir, 'web/old'), { recursive: true });
+  const ctx = start(dir, 'A');
+  const state = (id) => E.load(dir).memories.find((m) => m.id === id).lifecycle.state;
+  assert.equal(state(a.id), 'active');
+  assert.doesNotMatch(ctx, /var\/uploads.* no longer exists/);
+  assert.equal(state(b.id), 'stale');
+  assert.match(ctx, /web\/old\/\*\* no longer exists/);
 });
 
 test('S7 secrets never persist through any channel; restart; full artifact scan', async () => {
@@ -300,4 +395,48 @@ test('Extensions: replay, doctor, graph, history, explain path', async () => {
   assert.match(E.historyOp({}, { cwd: dir }), /violation/);
   assert.match(E.explainOp({ path: 'vendor/y.js' }, { cwd: dir }), /DENY|WARN/);
   assert.match(E.statusOp({ cwd: dir }), /Active: 1/);
+});
+
+test('Field test leftovers: doctor lists unchecked written rules (P4), other-language recall (P10), type aliases (P13), docs twin (P14), import (P15)', async () => {
+  const docs = {};
+  for (let i = 0; i < 14; i++) docs[`notes/n${i}.md`] = `# note ${i}\n`;
+  const dir = tmpProject({ files: { ...docs, 'tools/sync.py': 'print(1)\n', 'CLAUDE.md': '# Rules\n- Agents never push; the user pushes.\n- Never edit `notes/archive/` by hand.\n' } });
+  const ctx = start(dir, 'A');
+  assert.match(ctx, /Project: mostly documentation \(Markdown\), scripts in Python/, 'P14');
+  const E = await engine(dir);
+  const doctor = E.doctorOp({}, { cwd: dir });
+  assert.match(doctor, /CLAUDE.md:2 is a written prohibition with no checkable predicate.*Agents never push/s, 'P4');
+  assert.doesNotMatch(doctor, /notes\/archive.*no checkable predicate/, 'a rule with a predicate is not listed');
+  // P13
+  const rule = E.rememberOp({ type: 'rule', statement: 'Keep invoice numbers sequential per tenant' }, { cwd: dir });
+  assert.ok(rule.ok, rule.text);
+  assert.equal(E.load(dir).memories.find((m) => m.id === rule.id).type, 'constraint');
+  const guide = E.rememberOp({ type: 'Guideline', statement: 'Name SQL views with a v_ prefix' }, { cwd: dir });
+  assert.equal(E.load(dir).memories.find((m) => m.id === guide.id).type, 'convention');
+  // P10: aliases in the user's language, and Cyrillic transliteration for borrowed tech words.
+  E.rememberOp({ type: 'procedure', subject: 'local-db', statement: 'Start the local database with docker compose up -d orders-db before integration tests', aliases: ['запустити', 'базу', 'локально'] }, { cwd: dir });
+  E.rememberOp({ type: 'decision', subject: 'orders-db', statement: 'The orders service stores data in Postgres 16' }, { cwd: dir });
+  const ask = (s, p) => ctxOf(hook(dir, 'UserPromptSubmit', { session_id: s, prompt: p }));
+  assert.match(ask('U1', 'як запустити базу локально для тестів?'), /docker compose up -d orders-db/, 'aliases in the user\'s language');
+  // One borrowed word is weak evidence for the automatic per-prompt hook, but recall finds it.
+  assert.match(E.recallOp({ query: 'яку версію постгрес використовуємо' }, { cwd: dir }), /stores data in Postgres 16/, 'transliterated borrowed word');
+  assert.doesNotMatch(ask('U3', 'привіт, як справи?'), /ENGRAM memories/, 'small talk matches nothing');
+  // P15: import Claude auto-memory files.
+  const mem = path.join(dir, '..', `${path.basename(dir)}-automem`);
+  fs.mkdirSync(mem, { recursive: true });
+  fs.writeFileSync(path.join(mem, 'MEMORY.md'), '- [x](x.md)\n');
+  fs.writeFileSync(path.join(mem, 'refunds.md'), '---\nname: refund-approvals\ndescription: Refunds over 500 EUR need a second approver\nmetadata:\n  type: project\n---\n\nRefunds over 500 EUR need a second approver.\n**Why:** finance audit finding from 2026\n');
+  fs.writeFileSync(path.join(mem, 'tabs.md'), '---\nname: tabs\ndescription: Prefer short answers without tables\ntype: feedback\n---\nbody\n');
+  fs.writeFileSync(path.join(mem, 'dup.md'), '---\nname: views\ndescription: Name SQL views with a v_ prefix\ntype: reference\n---\n');
+  fs.writeFileSync(path.join(mem, 'trap.md'), '---\nname: tz\ndescription: Never compare order dates without converting to UTC first\ntype: trap\n---\n');
+  fs.writeFileSync(path.join(mem, 'leak.md'), '---\nname: key\ndescription: the deploy token is ' + 'gh' + 'p_' + 'Q1w2E3r4T5y6U7i8O9p0AaSsDdFfGgHhJjKk' + '\ntype: reference\n---\n');
+  fs.writeFileSync(path.join(mem, 'plain.md'), 'no frontmatter here\n');
+  const rep = E.importOp({ dir: mem }, { cwd: dir });
+  assert.match(rep, /3 new, 1 duplicates merged, 1 without frontmatter skipped, 1 refused/);
+  const all = E.load(dir).memories;
+  const ref = all.find((m) => m.subject === 'refund-approvals');
+  assert.equal(ref.type, 'fact'); assert.equal(ref.reason, 'finance audit finding from 2026'); assert.equal(ref.source.role, 'import');
+  assert.equal(all.find((m) => m.subject === 'tabs').type, 'preference');
+  assert.equal(all.find((m) => m.subject === 'tz').type, 'anti_pattern');
+  assert.doesNotMatch(engramBytes(dir), /Q1w2E3r4T5y6/);
 });

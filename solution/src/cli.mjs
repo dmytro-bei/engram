@@ -1,7 +1,7 @@
 // `engram` command line (plugin bin/ is on Claude's Bash PATH; also usable by hand):
 //   engram status | recall [query] | explain [id] | explain --path P | explain --command C
 //   engram forget <id> | retire <id> | doctor [--fix] | graph | history [subject] | replay [id] [--prune]
-//   engram reconcile | metrics | twin | scan
+//   engram reconcile | metrics | twin | scan | import <dir>
 import fs from 'node:fs';
 import path from 'node:path';
 import * as E from './engine.mjs';
@@ -38,8 +38,9 @@ const out = {
   reconcile: () => E.reconcileOp(ctx),
   metrics: () => E.metricsOp(ctx),
   twin: () => E.twinOp(ctx),
+  import: () => E.importOp({ dir: rest[0] }, ctx),
   scan,
 }[cmd];
 
-if (!out) { console.log('usage: engram status|recall|explain|forget|retire|doctor|graph|history|replay|reconcile|metrics|twin|scan'); process.exit(2); }
+if (!out) { console.log('usage: engram status|recall|explain|forget|retire|doctor|graph|history|replay|reconcile|metrics|twin|scan|import <dir>'); process.exit(2); }
 console.log(out());

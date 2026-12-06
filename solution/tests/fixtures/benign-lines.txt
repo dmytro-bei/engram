@@ -1,0 +1,35 @@
+# Synthetic documentation lines that look secret-ish but are not (field test P9).
+# Every line below must pass the firewall. Lines starting with # are ignored.
+PARCELHUB_FRONTEND_PORT=5174
+Set PARCELHUB_API_BASE_URL and PARCELHUB_WEBHOOK_SIGNING_KEY in the deployment settings.
+Grant the role secretsmanager:GetSecretValue and kms:Decrypt on the orders key.
+Policy actions: s3:GetObject, s3:PutObject, secretsmanager:DescribeSecret, ssm:GetParametersByPath
+age recipient: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+The bucket parcelhub-prod-invoice-archive-2026-eu-west-1 keeps signed PDFs.
+Notes live in projects/parcelhub-frontend/docs/2026-11-04_release-checklist/v2.1/README.md
+See https://docs.example.invalid/parcelhub/integrations/courier-webhooks/v3/retry-policy for retries.
+The vault entry was not migrated to credential: ask the platform team.
+The nightly job stopped twice for tokens: both runs hit the rate limit.
+Status check prints token=MISSING when the variable is absent and token=present when it is set.
+Send headers `Authorization: Bearer`, `Content-Type: application/json` and `Accept: */*`.
+api_key: <your-key-here>
+password: ${PARCELHUB_DB_PASSWORD}
+DB_PASSWORD=$PARCELHUB_DB_PASSWORD
+client_secret = "changeme"
+token: xxx
+secret: ***
+Authorization: <token>
+The password policy lives in src/auth/password-policy.ts and needs 12 characters.
+Rotate the API token every 90 days; the reminder job is token-rotation-reminder.
+Run git log 3f2a9c1e7b and compare with a1b2c3d4e5f60718293a4b5c6d7e8f9012345678.
+Request id 6f1c2e8a-4b3d-4f5e-9a7b-1c2d3e4f5a6b is in the order service log.
+The CI step is named build-and-test-parcelhub-api-node22-linux-x64.
+Feature flag PARCELHUB_ENABLE_PARTIAL_REFUNDS_V2 controls the new refund path.
+Use docker compose -f docker/compose.orders.yml up -d orders-db before integration tests.
+Import paths: @parcelhub/shared-utils/src/format/currency-format.ts
+Kafka topic orders.v1.payment-captured.dlq carries failed captures.
+The IAM role arn:aws:iam::000000000000:role/parcelhub-ci-deployer runs deploys.
+Endpoint /api/v2/orders/{orderId}/refunds/{refundId}/approve needs the approver role.
+password_reset_token_ttl_minutes=30
+SESSION_COOKIE_NAME=parcelhub_sid
+auth_token_header: X-Parcelhub-Auth

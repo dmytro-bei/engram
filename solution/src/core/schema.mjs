@@ -5,6 +5,18 @@ import { newId, nowIso, slug, clip } from './util.mjs';
 
 export const TYPES = ['decision', 'preference', 'convention', 'constraint', 'temporary_constraint', 'fact', 'architecture',
   'lesson', 'procedure', 'anti_pattern', 'correction'];
+// Common words for the same types (a model or an import may use them).
+export const TYPE_ALIASES = {
+  rule: 'constraint', requirement: 'constraint', restriction: 'constraint', prohibition: 'constraint', guardrail: 'constraint',
+  policy: 'convention', guideline: 'convention', standard: 'convention', style: 'convention', practice: 'convention',
+  temporary_rule: 'temporary_constraint', freeze: 'temporary_constraint',
+  feedback: 'preference', taste: 'preference',
+  note: 'fact', info: 'fact', knowledge: 'fact', reference: 'fact', project: 'fact', context: 'fact', user: 'fact',
+  design: 'architecture', adr: 'decision', choice: 'decision',
+  incident: 'lesson', postmortem: 'lesson', learning: 'lesson',
+  runbook: 'procedure', howto: 'procedure', how_to: 'procedure', recipe: 'procedure', workflow: 'procedure',
+  trap: 'anti_pattern', pitfall: 'anti_pattern', gotcha: 'anti_pattern', antipattern: 'anti_pattern',
+};
 export const LIFECYCLE = ['candidate', 'active', 'needs_verification', 'stale', 'superseded', 'expired', 'retired'];
 export const EFFECTIVE = new Set(['active', 'needs_verification']);
 export const ENFORCEMENT = ['none', 'advisory', 'warning', 'block'];
@@ -80,7 +92,11 @@ function cleanEvidence(e) {
 export function cleanEnforce(e) {
   if (!e || !ENFORCE_KINDS.includes(e.kind)) return null;
   switch (e.kind) {
-    case 'protect_path': { const paths = strList(e.paths, 20, 200).filter((p) => !p.includes('..')); return paths.length ? { kind: e.kind, paths } : null; }
+    case 'protect_path': {
+      const paths = strList(e.paths, 20, 200).filter((p) => !p.includes('..'));
+      const mode = ['read', 'any'].includes(e.mode) ? e.mode : undefined; // default: write
+      return paths.length ? { kind: e.kind, paths, ...(mode ? { mode } : {}) } : null;
+    }
     case 'forbid_command': { const commands = strList(e.commands, 20, 120); return commands.length ? { kind: e.kind, commands } : null; }
     case 'forbid_content': {
       const contains = strList(e.contains, 10, 80); const paths = strList(e.paths, 20, 200);
@@ -96,7 +112,8 @@ export function cleanEnforce(e) {
 
 /** Build a validated record from an untrusted candidate. Throws ValidationError. */
 export function buildRecord(c, { authority = 'claimed', role = 'claude', sessionId = null } = {}) {
-  const type = TYPES.includes(c.type) ? c.type : null;
+  const t = String(c.type || '').toLowerCase().trim().replace(/[\s-]+/g, '_');
+  const type = TYPES.includes(t) ? t : TYPE_ALIASES[t] || null;
   if (!type) throw new ValidationError(`type must be one of: ${TYPES.join(', ')}`);
   const statement = str(c.statement, 400, 6);
   if (!statement) throw new ValidationError('statement is required (6-400 chars)');
@@ -116,6 +133,8 @@ export function buildRecord(c, { authority = 'claimed', role = 'claude', session
     subject: slug(c.subject || statement.split(/\s+/).slice(0, 4).join(' ')),
     statement,
     reason: str(c.reason, 400) || null,
+    // Extra search words, e.g. in the user's language when the statement is English.
+    aliases: strList(c.aliases, 12, 40).map((k) => k.toLowerCase()),
     source: { role, authority: AUTHORITY.includes(authority) ? authority : 'inferred', by: str(c.by, 60) || (role === 'user' ? 'user' : null), quote: null, sessionId },
     decidedOn: cleanDecidedOn(c.decidedOn ?? c.when),
     createdAt: at,

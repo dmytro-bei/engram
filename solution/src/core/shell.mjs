@@ -45,14 +45,38 @@ export function parse(cmd) {
   }
   endSeg();
   for (const sub of subs) { const p = parse(sub); segments.push(...p.segments); redirects.push(...p.redirects); }
-  // bash -c "..." / sh -c '...'
+  // bash -c "..." / sh -lc '...' / powershell -Command "..." / pwsh -c ... / cmd /c ...
   for (const seg of [...segments]) {
-    const st = strip(seg);
-    if (/^(ba|z|da)?sh$/.test(st[0] || '') && st[1] === '-c' && st[2]) {
-      const p = parse(st[2]); segments.push(...p.segments); redirects.push(...p.redirects);
-    }
+    const inner = innerScript(strip(seg));
+    if (inner) { const p = parse(inner); segments.push(...p.segments); redirects.push(...p.redirects); }
   }
   return { segments, redirects: redirects.filter((r) => r && r !== '/dev/null' && !/^&?\d$/.test(r)) };
+}
+
+/** The script a shell-launching segment runs, or null. */
+function innerScript(st) {
+  const name = (st[0] || '').toLowerCase().replace(/\.exe$/, '');
+  if (/^(ba|z|da|k)?sh$/.test(name)) {
+    const i = st.findIndex((w, k) => k > 0 && /^-[a-z]*c[a-z]*$/.test(w));
+    return i > 0 && st[i + 1] ? st[i + 1] : null;
+  }
+  if (name === 'powershell' || name === 'pwsh') {
+    const i = st.findIndex((w, k) => k > 0 && /^[-/](c|command)$/i.test(w));
+    return i > 0 && st[i + 1] ? st.slice(i + 1).join(' ') : null;
+  }
+  if (name === 'cmd') {
+    const i = st.findIndex((w, k) => k > 0 && /^\/[ck]$/i.test(w));
+    return i > 0 && st[i + 1] ? st.slice(i + 1).join(' ') : null;
+  }
+  return null;
+}
+
+// git options that come before the subcommand: `git -C dir -c k=v --no-pager push` is `git push`.
+const GIT_OPT_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env', '--super-prefix']);
+function stripGitGlobals(seg) {
+  let i = 1;
+  while (i < seg.length && seg[i].startsWith('-')) i += GIT_OPT_WITH_VALUE.has(seg[i]) ? 2 : 1;
+  return i === 1 ? seg : [seg[0], ...seg.slice(i)];
 }
 
 function matchParen(s, open) {
@@ -84,8 +108,9 @@ export function strip(seg) {
     if (WRAPPERS.has(w)) { i++; while (i < seg.length && seg[i].startsWith('-')) i++; continue; }
     break;
   }
-  const out = seg.slice(i);
-  if (out[0]) out[0] = out[0].replace(/^.*\//, ''); // /usr/bin/rm -> rm
+  let out = seg.slice(i);
+  if (out[0]) out[0] = out[0].replace(/^.*[\\/]/, ''); // /usr/bin/rm -> rm, C:\...\git.exe -> git.exe
+  if (/^git(\.exe)?$/i.test(out[0] || '')) { out[0] = 'git'; out = stripGitGlobals(out); }
   return out;
 }
 
@@ -116,6 +141,31 @@ export function writeTargets(cmd) {
   return [...out].filter((t) => t && !t.startsWith('$'));
 }
 
+// Commands that read the files they are given. Value: how many leading non-option
+// arguments are not files (grep's pattern, sed's script, awk's program, jq's filter).
+const READERS = {
+  cat: 0, tac: 0, head: 0, tail: 0, less: 0, more: 0, nl: 0, strings: 0, xxd: 0, od: 0, hexdump: 0, base64: 0, wc: 0,
+  sqlite3: 0, duckdb: 0, file: 0, stat: 0, md5sum: 0, sha256sum: 0, diff: 0, cmp: 0, zcat: 0, bat: 0, open: 0, type: 0,
+  'get-content': 0, gc: 0, grep: 1, egrep: 1, fgrep: 1, rg: 1, ag: 1, sed: 1, awk: 1, jq: 1, sort: 0, uniq: 0, cut: 0, csvlook: 0,
+  python: 0, python3: 0, node: 0, tar: 0, zip: 0, unzip: 0, scp: 0, rsync: 0, cp: 0,
+};
+/** Files a command may read (best effort, raw strings as written). Copy sources count as reads. */
+export function readTargets(cmd) {
+  const out = new Set();
+  for (const raw of parse(cmd).segments) {
+    const seg = strip(raw);
+    const name = (seg[0] || '').toLowerCase();
+    if (!(name in READERS)) continue;
+    let args = seg.slice(1).filter((a) => !a.startsWith('-') && !/^[a-z]+=/.test(a));
+    if (name === 'grep' || name === 'egrep' || name === 'fgrep' || name === 'rg' || name === 'ag') {
+      args = args.slice(seg.some((a) => a === '-e' || a === '-f' || a.startsWith('--regexp')) ? 0 : 1);
+    } else args = args.slice(READERS[name]);
+    if (['cp', 'scp', 'rsync'].includes(name)) args = args.slice(0, -1); // the last is the destination
+    for (const a of args) if (a && !a.startsWith('$')) out.add(a);
+  }
+  return [...out];
+}
+
 /** Directories the command cd's into (relative targets may be relative to these). */
 export function cdDirs(cmd) {
   return commands(cmd).filter((s) => s[0] === 'cd' || s[0] === 'pushd').map((s) => s[1]).filter((d) => d && d !== '-' && !d.startsWith('$') && !d.startsWith('~'));
@@ -130,7 +180,22 @@ export function commands(cmd) {
 export function runsCommand(cmd, pattern) {
   const pw = commands(pattern)[0];
   if (!pw) return false;
-  return commands(cmd).some((seg) => pw.every((w, i) => seg[i] === w || (w === '*' && seg[i] != null)));
+  return commands(cmd).some((seg) => pw.every((w, i) => seg[i] === w || (w === '*' && seg[i] != null)) || pushMatches(seg, pw));
+}
+
+/** `git push <remote> <branch>` rules match any refspec that lands on that branch:
+ *  `origin HEAD:main`, `origin +main`, `origin refs/heads/main`, `--force origin main`, `origin :main`, `--all`. */
+function pushMatches(seg, pw) {
+  if (pw[0] !== 'git' || pw[1] !== 'push' || seg[0] !== 'git' || seg[1] !== 'push') return false;
+  const pos = (s) => s.slice(2).filter((w) => !w.startsWith('-'));
+  const [pRemote, ...pBranches] = pos(pw);
+  if (!pRemote) return true; // a plain `git push` rule: every push
+  const sp = pos(seg);
+  if (pRemote !== '*' && sp[0] !== pRemote) return false;
+  if (!pBranches.length) return true;
+  if (seg.some((w) => w === '--all' || w === '--mirror' || w === '--branches')) return true;
+  const dst = (r) => r.replace(/^\+/, '').split(':').pop().replace(/^refs\/heads\//, '');
+  return sp.slice(1).some((r) => pBranches.includes(dst(r)));
 }
 
 const READ_ONLY = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'grep', 'rg', 'find', 'fd', 'echo', 'printf', 'pwd', 'cd', 'which', 'type', 'wc',

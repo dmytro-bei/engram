@@ -35,7 +35,7 @@ test('MCP: initialize, list tools, remember, status, refusal of secrets', async 
   const byId = Object.fromEntries(res.map((r) => [r.id, r]));
   assert.equal(byId[1].result.serverInfo.name, 'engram');
   const names = byId[2].result.tools.map((t) => t.name);
-  for (const n of ['remember', 'recall', 'forget', 'status', 'explain', 'doctor', 'graph', 'history', 'replay', 'reconcile', 'policy', 'metrics', 'twin']) assert.ok(names.includes(n), n);
+  for (const n of ['remember', 'recall', 'forget', 'status', 'explain', 'doctor', 'graph', 'history', 'replay', 'reconcile', 'policy', 'import', 'metrics', 'twin']) assert.ok(names.includes(n), n);
   assert.match(byId[3].result.content[0].text, /^id: mem_[0-9a-f]{8}\ncreated:/);
   assert.match(byId[4].result.content[0].text, /refused/);
   assert.match(byId[5].result.content[0].text, /Active: 1[\s\S]*Secret firewall rejections: 1/);

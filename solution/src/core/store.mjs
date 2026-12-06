@@ -69,6 +69,16 @@ export function load(root) {
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
+/** Windows refuses to replace a file another process is reading at that instant: retry briefly. */
+function renameRetry(from, to) {
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(from, to); return; } catch (e) {
+      if (i >= 40 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) { try { fs.unlinkSync(from); } catch { /* ignore */ } throw e; }
+      sleep(15);
+    }
+  }
+}
+
 function withLock(root, fn) {
   const dir = ensureDir(root);
   const lock = path.join(dir, '.lock');
@@ -76,7 +86,8 @@ function withLock(root, fn) {
   let fd = null;
   while (fd === null) {
     try { fd = fs.openSync(lock, 'wx'); } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
+      // On Windows a lock file being deleted by another process reports EPERM/EACCES for a moment.
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
       try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) { fs.unlinkSync(lock); continue; } } catch { /* raced */ }
       if (Date.now() > deadline) throw new Error('engram: store is locked by another session');
       sleep(25);
@@ -102,7 +113,7 @@ export function safeWriteJson(root, name, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(value, null, 1));
-  fs.renameSync(tmp, file);
+  renameRetry(tmp, file);
 }
 
 /** Same as safeWriteJson for text files (generated MEMORY.md). */
@@ -113,7 +124,7 @@ export function safeWriteText(root, name, text) {
   const file = path.join(ensureDir(root), name);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  renameRetry(tmp, file);
 }
 
 /**

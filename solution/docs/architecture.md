@@ -25,7 +25,7 @@
 
 | Hook | Roles used | Output |
 |---|---|---|
-| `SessionStart` (startup/resume/clear/compact) | Observer (index CLAUDE.md), Validator (reconcile + decay), Navigator | `additionalContext`: project profile, changes since last session, project-wide memories with reasons, lessons, scoped-area summary, outdated CLAUDE.md lines, enforced rules, how to record |
+| `SessionStart` (startup/resume/clear/compact) | Observer (index CLAUDE.md, .claude/rules, AGENTS.md, folder-level files, @imports), Validator (reconcile + decay), Navigator | `additionalContext`: project profile, changes since last session, project-wide memories with reasons, lessons, scoped-area summary, outdated CLAUDE.md lines, enforced rules, how to record |
 | `UserPromptSubmit` | Validator (if >2 min since last), Navigator, Observer | relevant memories not yet shown this session; "record this" nudge for decision-like or correction prompts |
 | `PreToolUse` (Edit/Write/MultiEdit/NotebookEdit/Bash/Read) | Guardian, Validator (re-check end conditions before any deny), Navigator | `permissionDecision: deny` + reason, or `additionalContext` (reminder, scoped rules, lessons for this command) |
 | `PostToolUse` (file tools, Bash, `remember`) | Observer (provenance), Learner | provenance verdict; "learned" note |
@@ -68,7 +68,7 @@ Violations are counted once per `tool_use_id`. A user restating a broken rule (`
 
 ## Retrieval
 
-`rank()` = validity filter (effective states only, CLAUDE.md-indexed rules excluded because Claude already sees CLAUDE.md) → scope gate (path globs vs target paths or mentioned paths; keywords; tools; command trigger) → idf-weighted lexical overlap → authority weight → `needs_verification` penalty → limit and character budget. Memories already shown in this session are not repeated (reset on `clear`/`compact`).
+`rank()` = validity filter (effective states only, written rules excluded when Claude Code already loads their file (CLAUDE.md and its imports); rules from an AGENTS.md it does not load are included) → scope gate (path globs vs target paths or mentioned paths; keywords; tools; command trigger) → idf-weighted lexical overlap → authority weight → `needs_verification` penalty → limit and character budget. Memories already shown in this session are not repeated (reset on `clear`/`compact`); only memories actually rendered count as shown, so whatever a budget cuts stays retrievable.
 
 ## Project identity
 

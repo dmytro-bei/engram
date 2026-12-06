@@ -26,7 +26,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep",
         "hooks": [
           {
             "type": "command",

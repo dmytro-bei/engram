@@ -38,12 +38,13 @@ const TOOLS = [
         },
         enforce: {
           type: 'object',
-          description: 'Checkable rule. protect_path{paths} | forbid_command{commands} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
-          properties: { kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
+          description: 'Checkable rule. protect_path{paths, mode?: "write" (default) | "read" (never read/open: Read, Grep, cat, sqlite3, cp from...) | "any"} | forbid_command{commands} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
+          properties: { kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'] }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
           required: ['kind'],
         },
-        block: { type: 'boolean', description: 'true only if the user explicitly asked for the rule to be blocked/enforced right away.' },
+        block: { type: 'boolean', description: 'true when the user asked for the rule to be blocked/enforced right away. Without it a rule only reminds on its first break, so for rules whose first break already does damage (push/deploy/publish to a protected target, deleting data, reading customer data) ask the user whether to block from the start.' },
         evidence: { type: 'array', description: 'For facts: {kind:"file_contains",path,text} | {kind:"file_exists",path} | {kind:"dependency",name}', items: { type: 'object' } },
+        aliases: { type: 'array', items: { type: 'string' }, description: 'When the user wrote in another language than the statement: 3-5 search words in the language the user wrote in, so later requests in that language find this memory.' },
         supersedes: { type: 'array', items: { type: 'string' }, description: 'Ids of memories this replaces.' },
         violation: { type: 'boolean', description: 'true when the user restates a rule because it was broken again.' },
         confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
@@ -60,7 +61,8 @@ const TOOLS = [
   { name: 'history', description: 'Timeline of how memories changed (created, confirmed, superseded, expired, violations).', inputSchema: { type: 'object', properties: { subject: str('Subject key or memory id') } } },
   { name: 'replay', description: 'Replay recorded moments with and without a memory and report whether it changes the outcome. prune=true retires inferred/learned memories that never matter.', inputSchema: { type: 'object', properties: { id: str('Memory id (default: all)'), prune: { type: 'boolean' } } } },
   { name: 'reconcile', description: 'Re-check every memory against the project now (expiry conditions, evidence, moved files).', inputSchema: { type: 'object', properties: {} } },
-  { name: 'policy', description: 'Change a memory\'s rule: set a predicate, request blocking (block:true, only when the user asks) or reset to advisory (block:false).', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), block: { type: 'boolean' }, kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } } } },
+  { name: 'policy', description: 'Change a memory\'s rule: set a predicate, request blocking (block:true, only when the user asks) or reset to advisory (block:false).', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), block: { type: 'boolean' }, kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'], description: 'protect_path: what is forbidden' }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } } } },
+  { name: 'import', description: 'Import existing memory files (Claude auto-memory format: one .md per fact with name/description/type frontmatter) from a folder. Reports duplicates; secrets are refused.', inputSchema: { type: 'object', required: ['dir'], properties: { dir: str('Folder holding the memory .md files') } } },
   { name: 'metrics', description: 'Counters and hook latencies (no content).', inputSchema: { type: 'object', properties: {} } },
   { name: 'twin', description: 'Rebuild and show the project profile (languages, package manager, test setup) used for staleness checks.', inputSchema: { type: 'object', properties: {} } },
 ];
@@ -80,6 +82,7 @@ function call(name, args) {
     case 'replay': return E.replayOp(args, ctx);
     case 'reconcile': return E.reconcileOp(ctx);
     case 'policy': return E.policyOp(args, ctx);
+    case 'import': return E.importOp(args, ctx);
     case 'metrics': return E.metricsOp(ctx);
     case 'twin': return E.twinOp(ctx);
   }

@@ -3,7 +3,7 @@
 // the result is 'unknown' and the memory is NOT expired — it is flagged instead.
 import fs from 'node:fs';
 import path from 'node:path';
-import { branchMerged, renamedTo, isRepo } from '../core/git.mjs';
+import { branchMerged, renamedTo, isRepo, everTracked } from '../core/git.mjs';
 import { isSecretPath } from '../security/firewall.mjs';
 import { transition, isEffective } from '../core/schema.mjs';
 import { readJson, globToRegExp } from '../core/util.mjs';
@@ -88,8 +88,15 @@ export function checkEvidence(root, ev, ctx = {}) {
 }
 
 /** Scope paths that point at nothing any more are a staleness signal ("the code moved"). */
+const scopeBase = (p) => p.replace(/\/\*\*$/, '').replace(/\/$/, '');
+export function scopePathExists(root, p) { return exists(root, scopeBase(p)) || exists(root, p); }
+
+/** Scope paths that went away. A path that never existed (gitignored runtime data, a folder
+ *  created later) is not "gone": only flag paths that existed when the memory was recorded,
+ *  or, for records older than that field, paths git shows were once committed. */
 function deadScopePaths(root, m) {
-  return (m.scope.paths || []).filter((p) => !exists(root, p.replace(/\/\*\*$/, '').replace(/\/$/, '')) && !exists(root, p));
+  return (m.scope.paths || []).filter((p) => !scopePathExists(root, p)
+    && (Array.isArray(m.scope.existed) ? m.scope.existed.includes(p) : (!/[*?{]/.test(scopeBase(p)) && everTracked(root, scopeBase(p)))));
 }
 
 /**

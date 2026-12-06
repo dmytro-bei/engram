@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { scanString, scanValue, isSecretPath, loadKnownValues, resetKnownValues } from '../src/security/firewall.mjs';
 import { parse, writeTargets, runsCommand, signature, isReadOnly } from '../src/core/shell.mjs';
-import { globToRegExp, matchesAny, tokenize } from '../src/core/util.mjs';
+import { globToRegExp, matchesAny, tokenize, nativeDrivePath, relToRoot } from '../src/core/util.mjs';
 import { buildRecord, transition, ValidationError } from '../src/core/schema.mjs';
 import { remember, similarity } from '../src/cognition/librarian.mjs';
 import { classifyPrompt, verifyFromUser, predicateFromText, claudeMdRules } from '../src/cognition/observer.mjs';
@@ -10,7 +10,9 @@ import { classifyFailure, onFailure, onSuccess, resolveEpisode } from '../src/co
 import { evaluate, effectiveLevel } from '../src/cognition/guardian.mjs';
 import { emptyDoc } from '../src/core/store.mjs';
 import { rank, buildQuery } from '../src/cognition/navigator.mjs';
-import { tmpProject } from './helpers.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { tmpProject, PLUGIN } from './helpers.mjs';
 
 // Synthetic canaries, assembled at runtime so this file itself never contains a literal key.
 const C = {
@@ -33,6 +35,30 @@ test('firewall: no false positives on ordinary memory text', () => {
   for (const s of ['Use pnpm, not npm, for all package scripts', 'Do not modify src/auth/** until feature/oauth-migration is merged',
     'Run docker compose up -d db before npm run test:integration', 'commit 3f2a9c1 fixed it', 'API key is read from STRIPE_KEY in .env',
     'The password policy lives in src/auth/password-policy.ts', 'web/components/date-picker.tsx uses dayjs']) assert.equal(scanString(s), null, s);
+});
+
+test('firewall: benign documentation corpus passes, real-shaped secrets still refused (field test P9)', () => {
+  const corpus = fs.readFileSync(path.join(PLUGIN, 'tests/fixtures/benign-lines.txt'), 'utf8').split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+  // Built at runtime: the repo's own secret check refuses any literal login-in-URL shape.
+  corpus.push(['Use the form https://user', ':pass@third-party.example.invalid/ only in the docs, never real values.'].join(''));
+  assert.ok(corpus.length >= 30);
+  const flagged = corpus.filter((l) => scanString(l));
+  assert.deepEqual(flagged, [], `false positives: ${flagged.length}/${corpus.length}`);
+  // Assembled at runtime: this file must not contain a literal credential.
+  const j = (...p) => p.join('');
+  for (const s of [
+    j('DB_', 'PASSWORD=', 'Xk9mP2vLq7wR'),
+    j('export STRIPE_', 'SECRET=', 'correcthorse'),
+    j('api_', 'key: "', '9f8e7d6c5b4a3f2e1d0c', '"'),
+    j('client_secret = ', '"', 'Tz4!pQ8@wE1#', '"'),
+    j('x-api-', 'key: ', 'ab12cd34ef56'),
+    j('Authorization: ', 'Bearer ', 'Zr8Kp2Lm4Nq6Vt9W'),
+    j('mysql://orders:', 'Pw0rd2026x', '@db.internal/orders'),
+    j('redis://default:', 'hunter2', '@cache:6379'),
+    j('Cookie: sid=', 'a8F3kL9qZ2mN7pR4'),
+    j('AGE-SECRET-KEY-1', 'QYQZ3ZK7J4M8X2N5V9P6R3T8W1Y4C7F0H2K5L8N1Q4S7U0X3Z6B9D'),
+    j('token: ', 'Qm9x7Lk2Vb8Nz4Rt6Yw1Pa3Sd5'),
+  ]) assert.ok(scanString(`note: ${s}`), `missed: ${s.slice(0, 12)}…`);
 });
 
 test('firewall: values from .env files and env vars are recognised even when low-entropy', () => {
@@ -69,6 +95,51 @@ test('shell: segments, quoting, redirection, subshells, bash -c', () => {
   assert.ok(isReadOnly('git status && ls -la'));
   assert.ok(!isReadOnly('docker compose up -d'));
   assert.equal(parse('a "b;c" d').segments.length, 1);
+});
+
+test('shell: forbid_command bypass table (field test P5)', () => {
+  const rows = [
+    // [command, rule, should match]
+    ['git -C . push', 'git push', true],
+    ['git -c core.askpass=x push origin main', 'git push origin main', true],
+    ['git --git-dir=.git --work-tree=. push', 'git push', true],
+    ['git --no-pager -C sub push origin main', 'git push origin main', true],
+    ['git push origin HEAD:main', 'git push origin main', true],
+    ['git push origin +main', 'git push origin main', true],
+    ['git push origin refs/heads/main', 'git push origin main', true],
+    ['git push --force origin main', 'git push origin main', true],
+    ['git push -u origin feature/x:main', 'git push origin main', true],
+    ['git push origin :main', 'git push origin main', true],
+    ['git push --all origin', 'git push origin main', true],
+    ['git push origin feature/x', 'git push origin main', false],
+    ['git push upstream main', 'git push origin main', false],
+    ['powershell -c "git push"', 'git push', true],
+    ['pwsh -NoProfile -Command git push origin main', 'git push origin main', true],
+    ['powershell.exe -Command "cd app; git push"', 'git push', true],
+    ['cmd /c git push', 'git push', true],
+    ['cmd.exe /C "cd app & git push"', 'git push', true],
+    ['bash -lc "git push"', 'git push', true],
+    ['sh -ec "npm publish"', 'npm publish', true],
+    ['echo "git push"', 'git push', false],
+    ['git log --grep push', 'git push', false],
+  ];
+  for (const [cmd, rule, want] of rows) assert.equal(runsCommand(cmd, rule), want, `${cmd}  vs  ${rule}`);
+  assert.ok(writeTargets('git -C . checkout -- src/auth/a.ts').includes('src/auth/a.ts'));
+  assert.ok(writeTargets('powershell -Command "echo x > src/auth/a.ts"').includes('src/auth/a.ts'));
+});
+
+test('paths: Git Bash, Cygwin and WSL drive paths map to Windows paths (field test P7)', () => {
+  assert.equal(nativeDrivePath('/c/Users/dev/app/x.py', 'win32'), 'C:/Users/dev/app/x.py');
+  assert.equal(nativeDrivePath('/mnt/d/work/app', 'win32'), 'D:/work/app');
+  assert.equal(nativeDrivePath('/cygdrive/e/x', 'win32'), 'E:/x');
+  assert.equal(nativeDrivePath('/c/Users/dev', 'linux'), '/c/Users/dev');
+  assert.equal(nativeDrivePath('src/a.ts', 'win32'), 'src/a.ts');
+  assert.equal(nativeDrivePath('/usr/bin', 'win32'), '/usr/bin');
+  if (process.platform === 'win32') {
+    const root = process.cwd();
+    const posix = '/' + root[0].toLowerCase() + root.slice(2).replace(/\\/g, '/') + '/src/engine.mjs';
+    assert.equal(relToRoot(root, posix), 'src/engine.mjs');
+  }
 });
 
 test('glob matching', () => {
@@ -130,6 +201,30 @@ test('observer: decision cues, provenance check, CLAUDE.md predicates', () => {
   assert.deepEqual(predicateFromText('Never edit `db/migrations/` by hand'), { kind: 'protect_path', paths: ['db/migrations/'] });
   assert.deepEqual(predicateFromText("Don't run `npm publish` from a laptop"), { kind: 'forbid_command', commands: ['npm publish'] });
   assert.equal(claudeMdRules('# T\n- Never edit `gen/`\n- The app is a shop\n').length, 1);
+});
+
+test('observer: wrapped list items and emphasis (field test P3)', () => {
+  const md = [
+    '# Agent rules', '',
+    '6. **Commit** your work locally.',
+    '   **Never run `git push`** — the user pushes.',
+    '7. Commit messages and PR descriptions must not mention the assistant, its tools,',
+    '   or the model that wrote them.',
+    '- __Always__ run `make lint`',
+    '  before handing work back.',
+    '',
+    '```sh', '- never run this inside a fence', '```',
+    'The shop sells parcels. Never write to `data/live/` from a script. It is read by the courier sync.',
+  ].join('\n');
+  const rules = claudeMdRules(md);
+  const texts = rules.map((r) => r.text);
+  assert.ok(texts.includes('Commit your work locally. Never run `git push` — the user pushes.'), texts.join(' | '));
+  assert.equal(rules.find((r) => r.text.startsWith('Commit your')).line, 3, 'line of the item start');
+  assert.ok(texts.some((t) => t.endsWith('or the model that wrote them.')), 'not cut mid-sentence');
+  assert.ok(texts.includes('Always run `make lint` before handing work back.'));
+  assert.ok(!texts.some((t) => t.includes('inside a fence')));
+  assert.deepEqual(predicateFromText(texts[0]), { kind: 'forbid_command', commands: ['git push'] });
+  assert.ok(texts.includes('The shop sells parcels. Never write to `data/live/` from a script. It is read by the courier sync.'));
 });
 
 test('learner: classification never keeps raw output, fix detection', () => {

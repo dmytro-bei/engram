@@ -20,8 +20,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Value checks keep the name-based detectors from firing on documentation and prose:
+// "token=MISSING", "headers `Authorization: Bearer`", a doc URL with a "user:pass" placeholder login, IAM actions
+// such as "secretsmanager:GetSecretValue" and env var NAMES are not credentials.
+const PLACEHOLDER_RE = /^(?:missing|present|absent|set|unset|none|null|nil|empty|required|optional|redacted|hidden|masked|changeme|change_me|example|sample|dummy|placeholder|todo|tbd|value|string|your[_-]?\w*|pass|password|passwd|pwd|secret|token|user|username|bearer|basic|token|digest)$/i;
+function isPlaceholder(v) {
+  return PLACEHOLDER_RE.test(v)
+    || /^(?:x{3,}|\*{3,}|\.{3,}|-+|_+|0+)$/i.test(v)          // xxx, ***, ...
+    || /^<.*>?$|^\{\{.*\}?\}?$|^\$\{|^\$[A-Za-z_]|^%[A-Za-z_]+%$/.test(v) // <token>, {{token}}, ${VAR}, $VAR, %VAR%
+    || /^(?:process\.env|os\.environ|env)[.[]/.test(v)
+    || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(v);            // another env var NAME
+}
+const classes = (v) => [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(v)).length;
+/** A value that could be a credential, not a word, identifier or placeholder. */
+function secretLike(v, { minLen = 8 } = {}) {
+  v = String(v).replace(/^[`"']+|[`"'.,;:)\]]+$/g, '');
+  if (v.length < minLen || isPlaceholder(v)) return false;
+  if (/^[A-Z]?[a-z]+(?:[A-Z][a-z]+)+$/.test(v)) return false;   // CamelCase identifier: GetSecretValue
+  if (/^[A-Z][a-z]*(?:-[A-Z]?[a-z]+)+$/.test(v)) return false;  // header name: X-Orderdesk-Auth
+  if (/^[a-z]+$/.test(v) && v.length < 20) return false;        // a plain word
+  return classes(v) >= 2 || (v.length >= 20 && entropy(v) >= 3.5);
+}
+
 const PATTERNS = [
   ['private-key', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/],
+  ['age-secret-key', /\bAGE-SECRET-KEY-1[0-9A-Z]{40,}/],
   ['anthropic/openai-key', /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}/],
   ['stripe-key', /\b[rsp]k_(?:live|test)_[A-Za-z0-9]{10,}/],
   ['github-token', /\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}/],
@@ -32,19 +55,27 @@ const PATTERNS = [
   ['slack-token', /\bxox[abposr]-[A-Za-z0-9-]{10,}/],
   ['slack-webhook', /hooks\.slack\.com\/services\/[A-Za-z0-9/]+/],
   ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}/],
-  ['bearer', /\b[Bb]earer\s+[A-Za-z0-9._~+/=-]{12,}/],
+  ['bearer', /\b[Bb]earer\s+([A-Za-z0-9._~+/=-]{12,})/g, (m) => !isPlaceholder(m[1])],
   ['basic-auth-header', /\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}/],
-  ['auth-header', /\b(?:authorization|x-api-key|api-key|x-auth-token)\s*[:=]\s*["']?[^\s"']{8,}/i],
-  ['url-credentials', /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i],
-  ['cookie', /\b(?:set-)?cookie\s*:\s*[^\s;]+=[^\s;]{12,}/i],
-  // NAME=value / NAME: value where NAME looks secret and the value is non-trivial.
+  ['auth-header', /\b(?:authorization|x-api-key|api-key|x-auth-token)\s*[:=]\s*["'`]?([^\s"'`]{8,})/gi, (m) => secretLike(m[1])],
+  ['url-credentials', /[a-z][a-z0-9+.-]*:\/\/([^/\s:@]+):([^/\s@]+)@/gi, (m) => !isPlaceholder(m[2]) && m[2].length >= 3],
+  ['cookie', /\b(?:set-)?cookie\s*:\s*[^\s;]+=([^\s;]{12,})/gi, (m) => secretLike(m[1])],
+  // NAME=value / NAME: value where NAME looks secret and the value could be a credential.
+  // `DB_PASSWORD=correcthorse` (a variable assigned a value) counts even for a plain word;
+  // "credential: rotated" (prose after a colon) needs a value that is not a plain word.
   ['secret-assignment',
-    /\b[A-Za-z0-9_.-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?(?:token|key)|credential|dsn)[A-Za-z0-9_.-]*\s*[:=]\s*["']?(?!\$\{|<|\*{3}|x{3})[^\s"'`,;)]{6,}/i],
+    /\b([A-Za-z0-9_.-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?(?:token|key)|credential|dsn)[A-Za-z0-9_.-]*)(\s*[:=]\s*)["']?([^\s"'`,;)]{6,})/gi,
+    (m) => {
+      const [, name, sep, v] = m;
+      if (isPlaceholder(v.replace(/[.:]+$/, ''))) return false;
+      if (/^=$/.test(sep) && /(?:^|[_.-])(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?(?:token|key)|dsn)$/i.test(name)) return true;
+      return secretLike(v, { minLen: 6 });
+    }],
 ];
 
-// Values that look like a long random token: >= 24 chars of [A-Za-z0-9+/_=-],
-// containing letters AND digits, and with high Shannon entropy.
-const TOKEN_RE = /[A-Za-z0-9+/_=-]{24,}/g;
+// Values that look like a long random token: >= 24 chars of [A-Za-z0-9+/_-] (plus base64
+// padding), containing letters AND digits, and with high Shannon entropy.
+const TOKEN_RE = /[A-Za-z0-9+/_-]{24,}={0,2}/g;
 
 function entropy(s) {
   const freq = new Map();
@@ -54,11 +85,17 @@ function entropy(s) {
   return h;
 }
 
+// A word-like part of an identifier: all letters, all digits, or a short mix (v2, 5174, eu1).
+const wordPart = (p) => /^[A-Za-z]+$/.test(p) || /^[0-9]+$/.test(p) || p.length <= 4;
 function looksLikeRandomToken(tok) {
   if (!/[A-Za-z]/.test(tok) || !/[0-9]/.test(tok)) return false;
   if (/^[0-9a-f]{40}$/i.test(tok) || /^[0-9a-f]{7,12}$/i.test(tok)) return false; // git SHAs are not secrets
-  if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(tok) && entropy(tok) < 4.2) return false; // kebab/snake identifiers
-  if (/[/]/.test(tok) && tok.split('/').every((p) => /^[A-Za-z0-9_.-]{1,40}$/.test(p) && entropy(p) < 3.9)) return false; // paths
+  if (/^age1[02-9ac-hj-np-z]{58}$/.test(tok)) return false; // an age PUBLIC key (recipient)
+  if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(tok)) return false; // env var NAME
+  const parts = tok.split(/[-_]/);
+  if (parts.length > 1 && parts.every((p) => p === '' || wordPart(p))) return false; // kebab/snake slugs, bucket names
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(tok) && entropy(tok) < 4.2) return false;
+  if (/[/]/.test(tok) && tok.split('/').every((p) => p === '' || (/^[A-Za-z0-9_.:@+-]{1,60}$/.test(p) && (p.split(/[-_.]/).every(wordPart) || entropy(p) < 3.9)))) return false; // paths, URL parts
   return entropy(tok) >= 4.0;
 }
 
@@ -119,7 +156,10 @@ export function resetKnownValues() { knownValues = null; knownValuesRoot = null;
  */
 export function scanString(s) {
   if (typeof s !== 'string' || s.length === 0) return null;
-  for (const [name, re] of PATTERNS) if (re.test(s)) return name;
+  for (const [name, re, check] of PATTERNS) {
+    if (!check) { if (re.test(s)) return name; continue; }
+    for (const m of s.matchAll(re)) if (check(m)) return name;
+  }
   const toks = s.match(TOKEN_RE) || [];
   for (const t of toks) if (looksLikeRandomToken(t)) return 'high-entropy-token';
   if (knownValues) {
