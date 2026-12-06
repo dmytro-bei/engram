@@ -34,3 +34,5 @@
 **Where it stands:** Done and committed locally; nothing is pushed. These are not committed:
 - the edited retest-2 entry
 - three work-log entries, including this one
+
+Me: I ran Codex as an independent QA reviewer, and it also made a few fixes in parallel. Claude Code reviewed and refined those changes before committing them in 88bb65d. The local test suite and ./check passed; this revision was not retested in a live Claude Code session.
