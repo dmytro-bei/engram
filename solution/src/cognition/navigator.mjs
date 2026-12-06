@@ -7,8 +7,11 @@ import { runsCommand } from '../core/shell.mjs';
 
 const AUTH_W = { explicit: 1.0, written: 0.9, claimed: 0.6, observed: 0.6, inferred: 0.3 };
 
+// Folder names too generic to mean "the user is talking about this area".
+const GENERIC_DIRS = new Set(['src', 'lib', 'app', 'apps', 'packages', 'pkg', 'test', 'tests', 'spec', 'internal', 'cmd', 'source', 'code', 'main', 'common', 'shared']);
 function pathTokens(globs) {
-  return new Set(globs.flatMap((g) => g.split('/').filter((s) => s && !/[*?{]/.test(s))).map((s) => s.toLowerCase().replace(/\.[a-z0-9]+$/, '')));
+  return new Set(globs.flatMap((g) => g.split('/').filter((s) => s && !/[*?{]/.test(s))).map((s) => s.toLowerCase().replace(/\.[a-z0-9]+$/, ''))
+    .filter((s) => !GENERIC_DIRS.has(s)));
 }
 
 /** Gate + score one memory against a query. Returns {score, why} or null (excluded). */

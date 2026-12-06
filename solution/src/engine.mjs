@@ -77,6 +77,14 @@ function syncWrittenRules(doc, root, files) {
       present.add(norm);
       const existing = doc.memories.find((m) => m.source.role === 'claude_md' && normalizeStatement(m.statement) === norm);
       if (existing) { if (existing.source.by !== `${file}:${r.line}`) existing.source.by = `${file}:${r.line}`; continue; }
+      // The line is the written form of a memory ENGRAM already holds: either it replaced a
+      // superseded CLAUDE.md line at the same place (the proposed cleanup was applied), or it
+      // duplicates an active memory. Link it instead of creating a second record.
+      const at = `${file}:${r.line}`;
+      const replaced = doc.memories.find((m) => m.source.role === 'claude_md' && m.lifecycle.state === 'superseded' && m.source.by === at && m.supersededBy);
+      const twin = (replaced && doc.memories.find((m) => m.id === replaced.supersededBy && isEffective(m)))
+        || doc.memories.find((m) => isEffective(m) && m.source.role !== 'claude_md' && (normalizeStatement(m.statement) === norm || similarity(m.statement, r.text).dup));
+      if (twin) { twin.source.writtenIn = at; continue; }
       const enforce = predicateFromText(r.text);
       try {
         const rec = buildRecord({ type: enforce ? 'constraint' : 'convention', statement: r.text, enforce, by: `${file}:${r.line}`, confidence: 'high' }, { authority: 'written', role: 'claude_md' });
@@ -292,8 +300,10 @@ export function preTool(input) {
     });
   }
   // Context for this exact moment: rules scoped to the target file, lessons for this command.
+  // A lesson for this exact command is repeated right before it runs, even if it was shown at session start.
+  const triggered = new Set(doc.memories.filter((m) => m.trigger && a.command && runsCommand(a.command, m.trigger.command)).map((m) => m.id));
   const hits = rank(doc, buildQuery({ paths: a.paths, tool, command: a.command }), {
-    exclude: new Set([...(sess.injected || []), ...res.warns.map((w) => w.m.id)]), limit: 4, minScore: 3,
+    exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id)]), limit: 4, minScore: 3,
   });
   if (hits.length) {
     ctx.push(`ENGRAM — applies to this ${a.kind === 'bash' ? 'command' : 'file'}:`);

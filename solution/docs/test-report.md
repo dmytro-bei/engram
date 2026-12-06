@@ -2,7 +2,7 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
-## Deterministic automated tests: 33 / 33 pass
+## Deterministic automated tests: 33 / 33 pass (incl. regression checks from the sandbox run)
 
 | Test | What it proves |
 |---|---|
@@ -40,6 +40,22 @@ Windows 11 (process spawn is slower than on macOS/Linux), each hook a fresh `nod
 | PostToolUse Bash | 165 / 173 ms | 141 / 160 ms |
 
 SessionStart context with 200 memories: about 3.5k characters (budgeted).
+
+## Sandbox run on a fictional app (scripted model, real plugin)
+
+`tests/sandbox-drive.mjs` ran 7 fresh sessions on `orderflow`, a fictional order-processing repo created from scratch with empty plugin memory: API (`src/api/`), web checkout (`src/web/checkout/`), generated pricing tables (`src/pricing-tables/`), an integration test that needs a local "ledger stub" started first, and a `feature/checkout-v2` branch. Real hooks, real MCP server, real commands and edits. The model's tool calls were scripted. Full log: [sandbox-run-log.md](sandbox-run-log.md).
+
+| Job | Observed |
+|---|---|
+| Decision with who/when/why | Session 1 records "Refunds above 500 EUR need manual approval", why "Chargeback fraud spiked in November", by "Priya (payments), decided Mon 30 Nov". Verified against the user's words → `explicit`. Shown again in sessions 2+ when working in `src/api/` |
+| Rule only in its folder | API rules appear for `src/api/*` reads and prompts, never for checkout work. The checkout freeze appears only for checkout |
+| Temporary rule retired | Freeze reminded on the first checkout edit. After `git merge feature/checkout-v2`, session 6 reports EXPIRED and the edit on checkout passes |
+| Learn from a failed command | `npm run test:int` → ECONNREFUSED 127.0.0.1:7421 → `node scripts/start-ledger-stub.js` → pass ⇒ lesson. Session 4 shows it at start and again right before `npm run test:int` |
+| Replace, don't duplicate | "Switching order IDs to ULIDs" supersedes the CLAUDE.md "UUIDv4" rule. ENGRAM points at CLAUDE.md:3; after the edit there is still exactly one ULID memory |
+| Block a repeated written-rule violation | CLAUDE.md "Never edit `src/pricing-tables/` by hand": 1st Edit → reminder. Next session: Edit, `sed -i` and `>>` are all denied before running; file hash unchanged |
+| Persisted | `.engram/` only (13 files, 57 KB, git-ignored by its own `.gitignore`). `engram scan`: PASS. `engram doctor`: consistent |
+
+The first pass of this run found four bugs, now fixed with regression tests: "again" read as a correction; "standard" read as a decision cue; a lesson already shown at session start was not repeated before its command; and the rewritten CLAUDE.md line was imported as a duplicate memory. A generic folder name (`src`) also pulled an unrelated rule into a prompt.
 
 ## Not verified here
 

@@ -84,6 +84,7 @@ test('S4 failure learning carries into the next session', () => {
   assert.match(start(dir, 'B'), /Lessons learned[\s\S]*npm run test:int[\s\S]*docker compose up -d db/);
   const before = pre(dir, 'C', 'Bash', { command: 'cd . && npm run test:int' });
   assert.match(ctxOf(before), /docker compose up -d db/, 'shown right before the command in a fresh session');
+  assert.match(ctxOf(pre(dir, 'B', 'Bash', { command: 'npm run test:int' })), /docker compose up -d db/, 'regression: repeated before the command even after session start showed it');
   assert.doesNotMatch(engramBytes(dir), /ECONNREFUSED 127/, 'raw error output is never stored');
 });
 
@@ -106,6 +107,13 @@ test('S5 conflict consolidation: newer preference replaces older, one effective 
   const E2 = E.load(dir);
   assert.equal(E2.memories.find((m) => m.id === npmRule.id).lifecycle.state, 'superseded');
   assert.match(start(dir, 'C'), /CLAUDE\.md:2 still says "Use npm for all package scripts".*Propose editing/s);
+  // Regression: applying the proposed edit must not create a second record for the rewritten line.
+  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '# Project\n- Use pnpm for package scripts (workspaces support).\n');
+  const ctxD = start(dir, 'D');
+  assert.doesNotMatch(ctxD, /CLAUDE\.md needs a cleanup/);
+  const live2 = E.load(dir).memories.filter((m) => m.lifecycle.state === 'active' && /pnpm/.test(m.statement));
+  assert.equal(live2.length, 1, 'one effective pnpm rule after the CLAUDE.md edit');
+  assert.equal(live2[0].source.writtenIn, 'CLAUDE.md:2');
 });
 
 test('S6 repeated violation is blocked before execution; file unchanged', async () => {

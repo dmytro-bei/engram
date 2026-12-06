@@ -118,6 +118,9 @@ test('observer: decision cues, provenance check, CLAUDE.md predicates', () => {
   assert.ok(classifyPrompt('we use pnpm here, not npm').decision);
   assert.ok(!classifyPrompt('fix the failing test in utils').decision);
   assert.ok(classifyPrompt('I told you not to touch that file').correction);
+  assert.ok(!classifyPrompt('Please run the integration tests again.').correction, 'regression: "again" alone is not a correction');
+  assert.ok(!classifyPrompt('Set the standard shipping rate to 5.9, quick fix.').decision, 'regression: "standard" is not a decision cue');
+  assert.ok(classifyPrompt('you did it again, I said leave that file').correction);
   assert.ok(verifyFromUser(['we always use pnpm in this repo'], 'we always use pnpm', 'Use pnpm').verified);
   assert.ok(!verifyFromUser(['fix the bug'], 'never edit migrations', 'Never edit migrations').verified);
   assert.deepEqual(predicateFromText('Never edit `db/migrations/` by hand'), { kind: 'protect_path', paths: ['db/migrations/'] });
@@ -162,5 +165,7 @@ test('navigator: scope gate keeps frontend rules out of backend work', () => {
   assert.deepEqual(be.map((h) => h.m.subject), ['api']);
   const fe = rank(doc, buildQuery({ text: 'restyle web/components/Button.tsx' }), { minScore: 1 });
   assert.deepEqual(fe.map((h) => h.m.subject), ['ui']);
+  remember(doc, { type: 'constraint', subject: 'freeze', statement: 'Do not modify src/web/checkout yet', scope: { paths: ['src/web/checkout/**'] } });
+  assert.equal(rank(doc, buildQuery({ text: 'every handler in src/api must validate input' }), { minScore: 1 }).filter((h) => h.m.subject === 'freeze').length, 0, 'regression: "src" alone does not pull in a src/web rule');
   assert.ok(tokenize('Running tests').includes('runn') || tokenize('Running tests').includes('run'));
 });

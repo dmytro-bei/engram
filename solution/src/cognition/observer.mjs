@@ -11,10 +11,11 @@ const DECISION_CUES = [
   /\b(because|the reason (is|being)|since we|so that we)\b.*\b(use|keep|avoid|prefer|need|must|should)\b/i,
   /\b(prefer|instead of|rather than|switch(ed)? (to|from)|replace[sd]? .* with|no longer|not anymore|deprecated)\b/i,
   /\b(remember|note|keep in mind|fyi|heads up)\b.*\b(that|this|we|to)\b/i,
-  /\b(convention|rule|policy|standard|decision)\b/i,
+  /\b(convention|policy|decision|we agreed)\b/i,
 ];
 
-const CORRECTION_CUES = /\b(i (told|said|asked) you|again\b|how many times|i already said|stop doing|you keep|that'?s wrong|not like that|undo that|why did you)\b/i;
+// "run the tests again" is not a correction; "you did it again" is.
+const CORRECTION_CUES = /\b(i (told|said|asked) you|(you|it|that) (did|broke|happened|changed) (it |that |this )?again|again\?!|how many times|i already said|stop doing|you keep|that'?s wrong|not like that|undo that|why did you)\b/i;
 
 /** Classify a user prompt. Pure function over the prompt; nothing is stored. */
 export function classifyPrompt(prompt) {
