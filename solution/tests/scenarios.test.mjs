@@ -11,12 +11,15 @@ import { resetKnownValues } from '../src/security/firewall.mjs';
 
 const start = (dir, s) => ctxOf(hook(dir, 'SessionStart', { session_id: s, source: 'startup' }));
 const pre = (dir, s, tool, input, id) => hook(dir, 'PreToolUse', { session_id: s, tool_name: tool, tool_input: input, tool_use_id: id || `t-${Math.random()}` });
+// What a pre-tool hook told Claude: added context, or the reason of a hold or a block.
+const told = (r) => ctxOf(r) || r.json?.hookSpecificOutput?.permissionDecisionReason || '';
 
 test('S1 cross-session recall with reason and provenance', async () => {
   const dir = tmpProject({ files: { 'package.json': '{"name":"x"}' } });
   const said = 'btw on 2026-11-23 we decided on Postgres over Mongo, because reporting needs joins — Dana (tech lead) agreed';
   start(dir, 'A');
-  assert.match(ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'A', prompt: said })), /record it with the remember tool/);
+  // The hook writes the decision down itself; Claude then completes it (who decided, when, a clean statement).
+  assert.match(ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'A', prompt: said })), /wrote this down itself from the user's message[\s\S]*why: reporting needs joins ·/);
   const r = await rememberAsClaude(dir, { type: 'decision', subject: 'database', statement: 'Use Postgres, not MongoDB, for persistence', reason: 'Reporting needs joins', by: 'Dana (tech lead)', decidedOn: '2026-11-23', quote: 'we decided on Postgres over Mongo, because reporting needs joins' }, [said], 'A');
   assert.match(r.post, /matched the user's own words/);
   const ctxB = start(dir, 'B');
@@ -26,10 +29,21 @@ test('S1 cross-session recall with reason and provenance', async () => {
   assert.match(E.explainOp({ id: r.id }, { cwd: dir }), /decided 2026-11-23, recorded/);
 });
 
-test('S1b Stop hook nudges once when a decision was not recorded', () => {
+test('S1b a lasting rule is written down in code; the Stop nudge is kept for what code cannot write down', async () => {
   const dir = tmpProject();
+  const E = await engine(dir);
   start(dir, 'A');
   hook(dir, 'UserPromptSubmit', { session_id: 'A', prompt: 'from now on never use moment.js, we use dayjs' });
+  const waiting = E.load(dir).memories.filter((m) => m.lifecycle.state === 'candidate');
+  assert.equal(waiting.length, 1, 'written down by the hook, not yet in force');
+  assert.equal(hook(dir, 'Stop', { session_id: 'A', stop_hook_active: false }).json, null, 'nothing to nag about: it is recorded');
+  const kept = E.load(dir).memories.find((m) => m.id === waiting[0].id);
+  assert.equal(kept.lifecycle.state, 'active');
+  assert.equal(kept.source.authority, 'explicit');
+  assert.equal(kept.source.quote, 'from now on never use moment.js, we use dayjs');
+  assert.equal(kept.source.saidBy, 'test', 'who said it: the name git knows');
+  // A complaint about no rule ENGRAM knows cannot be written down by code: Claude is asked, once.
+  hook(dir, 'UserPromptSubmit', { session_id: 'A', prompt: 'you did it again, how many times do I have to repeat myself' });
   const s1 = hook(dir, 'Stop', { session_id: 'A', stop_hook_active: false });
   assert.equal(s1.json?.decision, 'block');
   assert.equal(hook(dir, 'Stop', { session_id: 'A', stop_hook_active: true }).json, null, 'never loops');
@@ -133,8 +147,12 @@ test('S3 scoped knowledge: frontend rule only in frontend work', async () => {
   await rememberAsClaude(dir, { type: 'convention', subject: 'api-errors', statement: 'Return API errors as RFC 7807 problem+json', scope: { paths: ['api/**'] } }, ['api errors must be RFC 7807 problem+json']);
   const ctx = start(dir, 'A');
   assert.doesNotMatch(ctx, /Tailwind|7807/, 'scoped rules are not dumped at session start');
-  const be = pre(dir, 'A', 'Edit', { file_path: path.join(dir, 'api/users.ts'), new_string: '' });
-  assert.match(ctxOf(be), /7807/); assert.doesNotMatch(ctxOf(be), /Tailwind/);
+  // A write is held once so the folder's rules arrive before it, not with its result; the retry goes through.
+  const editApi = { file_path: path.join(dir, 'api/users.ts'), new_string: '' };
+  const be = pre(dir, 'A', 'Edit', editApi);
+  assert.equal(decisionOf(be), 'deny');
+  assert.match(told(be), /held this change once[\s\S]*7807/); assert.doesNotMatch(told(be), /Tailwind/);
+  assert.equal(decisionOf(pre(dir, 'A', 'Edit', editApi)), 'allow');
   const fe = pre(dir, 'A', 'Read', { file_path: path.join(dir, 'web/Button.tsx') });
   assert.match(ctxOf(fe), /Tailwind/); assert.doesNotMatch(ctxOf(fe), /7807/);
   const p = ctxOf(hook(dir, 'UserPromptSubmit', { session_id: 'C', prompt: 'add a hover state to web/Button.tsx' }));
@@ -151,8 +169,10 @@ test('S4 failure learning carries into the next session', () => {
   assert.match(ctxOf(learned), /ENGRAM learned.*docker compose up -d db/s);
   assert.match(start(dir, 'B'), /Lessons learned[\s\S]*npm run test:int[\s\S]*docker compose up -d db/);
   const before = pre(dir, 'C', 'Bash', { command: 'cd . && npm run test:int' });
-  assert.match(ctxOf(before), /docker compose up -d db/, 'shown right before the command in a fresh session');
-  assert.match(ctxOf(pre(dir, 'B', 'Bash', { command: 'npm run test:int' })), /docker compose up -d db/, 'regression: repeated before the command even after session start showed it');
+  assert.equal(decisionOf(before), 'deny', 'held once, so the lesson is read before the command runs');
+  assert.match(told(before), /docker compose up -d db/, 'shown right before the command in a fresh session');
+  assert.equal(decisionOf(pre(dir, 'C', 'Bash', { command: 'cd . && npm run test:int' })), 'allow', 'the retry runs');
+  assert.match(told(pre(dir, 'B', 'Bash', { command: 'npm run test:int' })), /docker compose up -d db/, 'regression: repeated before the command even after session start showed it');
   assert.doesNotMatch(engramBytes(dir), /ECONNREFUSED 127/, 'raw error output is never stored');
 });
 
@@ -174,8 +194,13 @@ test('S5 conflict consolidation: newer preference replaces older, one effective 
   assert.match(r2.text, /confirmed|superseded/);
   const E2 = E.load(dir);
   assert.equal(E2.memories.find((m) => m.id === npmRule.id).lifecycle.state, 'superseded');
-  assert.match(start(dir, 'C'), /CLAUDE\.md:2 still says "Use npm for all package scripts".*Propose editing/s);
-  // Regression: applying the proposed edit must not create a second record for the rewritten line.
+  // The outdated line is rewritten where it stands, in the same turn: it must not load again next session.
+  assert.match(r2.post, /CLAUDE\.md:2 said "Use npm for all package scripts"[\s\S]*rewrote that line in place/);
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), '# Project\n- Use pnpm for package scripts, not yarn. Why: Workspaces support.\n');
+  const ctxC = start(dir, 'C');
+  assert.doesNotMatch(ctxC, /CLAUDE\.md needs a cleanup/);
+  assert.equal(E.load(dir).memories.filter((m) => m.lifecycle.state === 'active' && /pnpm/.test(m.statement)).length, 1, 'the rewritten line is not a second record');
+  // Regression: a person rewording that line by hand must not create a second record either.
   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '# Project\n- Use pnpm for package scripts (workspaces support).\n');
   const ctxD = start(dir, 'D');
   assert.doesNotMatch(ctxD, /CLAUDE\.md needs a cleanup/);
@@ -414,7 +439,7 @@ test('Extensions: repeated failures become a lesson; decay retires unused infere
   const E = await engine(dir);
   const lesson = E.load(dir).memories.find((m) => m.type === 'lesson');
   assert.match(lesson.statement, /`make e2e` keeps failing.*command not found: playwright/);
-  assert.match(ctxOf(pre(dir, 'C', 'Bash', { command: 'make e2e' })), /keeps failing/);
+  assert.match(told(pre(dir, 'C', 'Bash', { command: 'make e2e' })), /keeps failing/);
   E.rememberOp({ type: 'fact', statement: 'Old guess about the build cache', source: 'claude' }, { cwd: dir });
   await rememberAsClaude(dir, { type: 'preference', statement: 'Use npm install for dependencies' }, ['use npm install for dependencies']);
   await rememberAsClaude(dir, { type: 'fact', statement: 'The cache backend is Redis', evidence: [{ kind: 'file_contains', path: 'config/app.yaml', text: 'cache: redis' }] }, ['the cache backend is redis']);
@@ -499,7 +524,7 @@ test('Live-run regression: Claude Code\'s own CLAUDE_CODE_SESSION_ID is not a se
   assert.match(ctxOf(s), /ENGRAM project memory/);
   const u = hook(dir, 'UserPromptSubmit', { session_id: sid, prompt: 'from now on we always use pnpm' }, env);
   assert.equal(u.stderr, '');
-  assert.match(ctxOf(u), /record it with the remember tool/);
+  assert.match(ctxOf(u), /wrote this down itself from the user's message/);
   assert.ok(fs.existsSync(path.join(dir, '.engram', 'sessions', `${sid}.json`)));
   const leak = hook(dir, 'PostToolUseFailure', { session_id: sid, tool_name: 'Bash', tool_input: { command: `curl -H "x-token: ${secret}" localhost` }, error: 'Exit code 7' }, env);
   assert.equal(leak.code, 0);
@@ -580,7 +605,7 @@ test('Failure learning judges the fix by behaviour, not by words in its name', a
     assert.ok(lesson && lesson.statement.includes(`\`${fix}\``), fix);
     // The next session shows it before the command runs.
     start(dir, 'F2');
-    assert.match(ctxOf(pre(dir, 'F2', 'Bash', { command: 'bash scripts/smoke.sh' })), new RegExp(lesson.id), fix);
+    assert.match(told(pre(dir, 'F2', 'Bash', { command: 'bash scripts/smoke.sh' })), new RegExp(lesson.id), fix);
   }
   // Inline fix in the same line.
   const dir = tmpProject();
@@ -713,7 +738,7 @@ test('Live re-test 2: Stop nudge only for strong signals; CLAUDE.md "Install ...
   assert.equal(nudged("Fix the flaky smoke test. Don't modify any scripts."), false);
   assert.equal(nudged('Chores:\n1. bump fastapi\n2. regenerate the lockfile\n3. run the tests'), false);
   assert.equal(nudged('we use pnpm, not npm'), false, 'a weak cue gets the prompt hint, not an extra turn');
-  assert.equal(nudged('from now on we use uv instead of pip'), true);
+  assert.equal(nudged('I already said how I want the imports sorted, you keep ignoring it'), true, 'a complaint about a rule nobody recorded');
   const E = await engine(dir);
   const written = E.load(dir).memories.filter((m) => m.source.role === 'claude_md');
   const pipLine = written.find((m) => /pip install/.test(m.statement));
@@ -722,8 +747,11 @@ test('Live re-test 2: Stop nudge only for strong signals; CLAUDE.md "Install ...
   const said = 'from now on we use uv instead of pip';
   const r = await rememberAsClaude(dir, { type: 'convention', subject: 'python-deps', statement: 'Use uv instead of pip for dependencies', quote: said }, [said], 'N1');
   assert.match(r.text, /still say what the new rule replaces \("pip"\)[\s\S]*CLAUDE\.md:2 Install dependencies/);
+  // Once the rule is confirmed as the user's words, the line that still said pip is rewritten where it stands.
+  assert.match(r.post, /replaced what still told the reader to use the old way[\s\S]*CLAUDE\.md:2 said "Install dependencies[\s\S]*rewrote that line in place/);
+  assert.match(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), /^# Dev\n- Use uv instead of pip for dependencies\.\n- Never commit `\.env` files\.\n/);
   await rememberAsClaude(dir, { type: 'convention', subject: 'python-deps', statement: 'Use uv instead of pip for dependencies', quote: said, supersedes: [pipLine.id] }, [said], 'N1');
-  assert.match(start(dir, 'N2'), /CLAUDE\.md:2 still says "Install dependencies/);
+  assert.doesNotMatch(start(dir, 'N2'), /CLAUDE\.md needs a cleanup/);
   const said2 = 'never run pip install here';
   await rememberAsClaude(dir, { type: 'constraint', subject: 'no-pip', statement: 'Do not run pip install', quote: said2, enforce: { kind: 'forbid_command', commands: ['pip install'] } }, [said2], 'N2');
   pre(dir, 'N2', 'Bash', { command: 'pip install x' });
@@ -762,7 +790,10 @@ test('Live re-test 3: an opposite rule replaces a written record instead of merg
   const now = doc.memories.find((m) => m.id === r.id);
   assert.match(now.statement, /uv pip install .*not plain pip/);
   assert.deepEqual(now.enforce.commands, ['pip install']);
-  assert.match(start(dir, 'O2'), /CLAUDE\.md:3 still says "Install dependencies/);
+  assert.match(r.post, /CLAUDE\.md:3 said "Install dependencies[\s\S]*rewrote that line in place/);
+  assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), '# Dev\n\n- Install dependencies with `uv pip install -r requirements-dev.txt`, not plain pip.\n');
+  assert.doesNotMatch(start(dir, 'O2'), /CLAUDE\.md needs a cleanup/);
+  assert.equal(E.load(dir).memories.filter((m) => m.lifecycle.state === 'active' && /uv pip install/.test(m.statement)).length, 1);
   // A same-meaning restatement still merges, and does not pick up a predicate it did not have.
   const lib = await import('../src/cognition/librarian.mjs');
   assert.equal(lib.opposes('Use pnpm for installs', 'Use pnpm for all installs'), false);

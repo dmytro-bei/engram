@@ -23,9 +23,9 @@ export const ENFORCEMENT = ['none', 'advisory', 'warning', 'block'];
 // Authority, strongest first. Only explicit/written may ever reach blocking.
 export const AUTHORITY = ['explicit', 'written', 'claimed', 'observed', 'inferred'];
 export const AUTHORITY_RANK = Object.fromEntries(AUTHORITY.map((a, i) => [a, AUTHORITY.length - i]));
-export const EXPIRY_KINDS = ['date', 'branch_merged', 'file_exists', 'file_absent', 'dependency_added', 'dependency_removed'];
+export const EXPIRY_KINDS = ['date', 'branch_merged', 'tag_exists', 'file_exists', 'file_absent', 'dependency_added', 'dependency_removed', 'manual'];
 export const EVIDENCE_KINDS = ['file_exists', 'file_contains', 'dependency'];
-export const ENFORCE_KINDS = ['protect_path', 'forbid_command', 'forbid_content', 'require_before'];
+export const ENFORCE_KINDS = ['protect_path', 'forbid_command', 'forbid_content', 'require_before', 'avoid_command'];
 
 const str = (v, max, min = 0) => {
   if (typeof v !== 'string') return null;
@@ -69,6 +69,15 @@ function cleanExpiry(e) {
       const branch = str(e.branch, 120, 1);
       return branch && /^[A-Za-z0-9._/-]+$/.test(branch) ? { kind: 'branch_merged', branch, into: (str(e.into, 120) || '').match(/^[A-Za-z0-9._/-]*$/) ? str(e.into, 120) || null : null } : null;
     }
+    case 'tag_exists': {
+      const tag = str(e.tag ?? e.name, 120, 1);
+      return tag && /^[A-Za-z0-9._/@+-]+$/.test(tag) ? { kind: 'tag_exists', tag } : null;
+    }
+    // An end the code cannot check ("until the client signs off"): kept in the user's words and pointed out, never auto-expired.
+    case 'manual': {
+      const text = str(e.text, 160, 3);
+      return text ? { kind: 'manual', text } : null;
+    }
     case 'file_exists': case 'file_absent': {
       const p = str(e.path, 200, 1);
       return p && !p.includes('..') ? { kind: e.kind, path: p.replace(/^\.\//, '') } : null;
@@ -105,6 +114,11 @@ export function cleanEnforce(e) {
     case 'require_before': {
       const command = str(e.command, 120, 2), prerequisite = str(e.prerequisite, 120, 2);
       return command && prerequisite ? { kind: e.kind, command, prerequisite } : null;
+    }
+    // A way of running something that is known to fail here, and the way that works (from a lesson).
+    case 'avoid_command': {
+      const commands = strList(e.commands, 8, 160); const instead = str(e.instead, 200, 2);
+      return commands.length && instead ? { kind: e.kind, commands, instead, needs: strList(e.needs, 8, 80) } : null;
     }
   }
   return null;

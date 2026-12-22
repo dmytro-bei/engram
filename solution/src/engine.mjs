@@ -6,15 +6,22 @@ import path from 'node:path';
 import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, safeWriteText, SecretRejected, withLock } from './core/store.mjs';
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
 import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
+import { opposes } from './cognition/librarian.mjs';
 import { readJson, nowIso, clip, normalizeStatement, relToRoot, extractPaths, matchesAny } from './core/util.mjs';
-import { remember as libRemember, settleProvenance, forget as libForget, similarity, replacedWord } from './cognition/librarian.mjs';
+import { remember as libRemember, settleProvenance, forget as libForget, similarity, replacedWord, activate, supersede, tellsToUse, contradictions, ruleMeant } from './cognition/librarian.mjs';
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
-import { evaluate, denyMessage, warnMessage, describeAction, predicateMatch, effectiveLevel, canBlock } from './cognition/guardian.mjs';
-import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText } from './cognition/observer.mjs';
-import { onFailure, onSuccess, resolveEpisode, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
-import { signature, runsCommand, exitProbe, isReadOnly } from './core/shell.mjs';
+import { evaluate, denyMessage, warnMessage, holdMessage, describeAction, predicateMatch, effectiveLevel, canBlock } from './cognition/guardian.mjs';
+import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, lastAssistantText, isAgreement, proposalIn, GENERATED_START, GENERATED_END } from './cognition/observer.mjs';
+import { onFailure, onSuccess, resolveEpisode, resolveAlternative, outputFailure, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
+import { lastingIn, draft, handsOffTarget, swapOf } from './cognition/scribe.mjs';
+import { checkDiff, stagedDiff, installGitHook } from './cognition/check.mjs';
+import { sharingOn, setSharing, exportShared, importShared, announce } from './cognition/team.mjs';
+import { noteWritten, settleWritten, changedBack } from './cognition/reverted.mjs';
+import { replaceRule, replaceInRule, publishSection, publishFolderRules, isGeneratedRulesFile } from './core/instructions.mjs';
+import { signature, runsCommand, exitProbe, isReadOnly, parse as parseShell } from './core/shell.mjs';
 import { buildTwin, twinLine } from './core/twin.mjs';
+import { userName, renamedTo, everTracked, isRepo } from './core/git.mjs';
 
 export const REMEMBER_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__remember$/;
 export const ENGRAM_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__/;
@@ -64,7 +71,7 @@ const sid = (s) => String(s || 'nosession').replace(/[^A-Za-z0-9_-]/g, '').slice
 const sessFile = (root, s) => path.join(storeDir(root), 'sessions', `${sid(s)}.json`);
 
 export function loadSession(root, s) {
-  return readJson(sessFile(root, s), null) || { id: sid(s), startedAt: nowIso(), injected: [], failures: [], actions: [], ran: [], seq: 0 };
+  return readJson(sessFile(root, s), null) || { id: sid(s), startedAt: nowIso(), injected: [], failures: [], actions: [], ran: [], seq: 0, captured: [], heldAvoid: [], heldEvents: [] };
 }
 export function saveSession(root, sess) {
   try { safeWriteJson(root, `sessions/${sid(sess.id)}.json`, sess); } catch (e) {
@@ -132,6 +139,37 @@ function nestedRuleFiles(root) {
   return out;
 }
 
+function frontMatterPaths(fm) {
+  const out = [];
+  let inPaths = false;
+  for (const line of fm.split(/\r?\n/)) {
+    const kv = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    if (kv) {
+      inPaths = kv[1] === 'paths';
+      if (inPaths && kv[2].trim()) out.push(...kv[2].replace(/^\[|\]$/g, '').split(',').map((x) => x.trim().replace(/^["']|["']$/g, '')));
+      continue;
+    }
+    const item = /^\s*-\s+(.+)$/.exec(line);
+    if (inPaths && item) out.push(item[1].trim().replace(/^["']|["']$/g, ''));
+  }
+  return out.filter((p) => p && !p.includes('..')).slice(0, 20);
+}
+
+/** Paths and scripts a written line names (in backticks, or written out) that exist or were once committed. */
+function namedFiles(root, text) {
+  const out = new Set();
+  const consider = (raw) => {
+    const rel = raw.replace(/^\.\//, '').replace(/[),.;:]+$/, '');
+    if (!rel || rel.length > 200 || rel.includes('..') || path.isAbsolute(rel) || /[*?{<>$]/.test(rel) || !/[./]/.test(rel) || /^https?:/.test(rel) || /^\d+(\.\d+)*$/.test(rel)) return;
+    let ok = false;
+    try { ok = fs.existsSync(path.join(root, rel)); } catch { /* not a path */ }
+    if (ok || everTracked(root, rel)) out.add(rel);
+  };
+  for (const m of String(text).matchAll(/`([^`]+)`/g)) for (const w of m[1].split(/\s+/)) consider(w);
+  for (const p of extractPaths(text)) consider(p);
+  return [...out].slice(0, 4);
+}
+
 function readClaudeMd(root) {
   const out = [];
   const seen = new Set();
@@ -141,12 +179,16 @@ function readClaudeMd(root) {
     let text;
     try { const abs = path.join(root, norm); if (!fs.statSync(abs).isFile()) return; text = fs.readFileSync(abs, 'utf8').slice(0, 200000); } catch { return; }
     seen.add(norm);
-    out.push({ file: norm, text, inContext, scope: dir ? [`${dir}/**`] : [] });
+    // A rules file with `paths:` front matter applies to those paths only.
+    const fm = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+    const fmPaths = fm ? frontMatterPaths(fm[1]) : [];
+    if (fm) text = text.slice(0, fm.index) + fm[0].replace(/[^\r\n]/g, '') + text.slice(fm.index + fm[0].length); // keep line numbers
+    out.push({ file: norm, text, inContext, scope: fmPaths.length ? fmPaths : dir ? [`${dir}/**`] : [] });
     // Follow imports up to 4 levels (Claude Code follows 5); an imported file inherits the importer's context and scope.
     if (depth < 4) for (const imp of importsOf(text)) add(path.posix.join(path.posix.dirname(norm), imp), { inContext, dir, depth: depth + 1 });
   };
   for (const f of CLAUDE_MD_FILES) add(f, { inContext: true });
-  try { for (const n of fs.readdirSync(path.join(root, '.claude/rules')).sort()) if (n.endsWith('.md')) add(`.claude/rules/${n}`, { inContext: true }); } catch { /* none */ }
+  try { for (const n of fs.readdirSync(path.join(root, '.claude/rules')).sort()) if (n.endsWith('.md') && !isGeneratedRulesFile(`.claude/rules/${n}`)) add(`.claude/rules/${n}`, { inContext: true }); } catch { /* none */ }
   for (const f of AGENTS_FILES) add(f, { inContext: false });
   // Folder-level files apply to that folder only. Claude Code loads a nested CLAUDE.md when it works there; a nested AGENTS.md never.
   for (const n of nestedRuleFiles(root)) add(n.file, { inContext: n.file.endsWith('CLAUDE.md'), dir: n.dir });
@@ -167,8 +209,13 @@ function syncWrittenRules(doc, root, files) {
         if (existing.source.by !== `${file}:${r.line}`) existing.source.by = `${file}:${r.line}`;
         existing.source.inContext = inContext;
         if (scope.length && !existing.scope.paths.length) existing.scope.paths = scope;
+        // Records from before this check existed get it too: a line is only as good as the files it names.
+        if (!existing.evidence.length && !existing.evidenceChecked) { existing.evidence = namedFiles(root, r.text).map((p) => ({ kind: 'file_exists', path: p })); existing.evidenceChecked = true; }
         continue;
       }
+      // A line ENGRAM itself wrote in place of an outdated one stands for the memory that replaced it.
+      const mine = doc.memories.find((m) => m.source.writtenLine === norm && m.source.role !== 'claude_md');
+      if (mine) { mine.source.writtenIn = `${file}:${r.line}`; continue; }
       // The line is the written form of a memory ENGRAM already holds: either it replaced a
       // superseded CLAUDE.md line at the same place (the proposed cleanup was applied), or it
       // duplicates an active memory. Link it instead of creating a second record.
@@ -188,6 +235,9 @@ function syncWrittenRules(doc, root, files) {
         rec.reason = `Written in ${file}`;
         rec.source.by = `${file}:${r.line}`;
         rec.source.inContext = inContext;
+        // A line that names a script or file depends on it: if that file goes away or is renamed, the line is checked.
+        rec.evidence = namedFiles(root, r.text).map((p) => ({ kind: 'file_exists', path: p }));
+        rec.evidenceChecked = true;
         doc.memories.push(rec);
       } catch { /* not a valid statement */ }
     }
@@ -206,10 +256,15 @@ function claudeMdConflicts(doc, files) {
   const out = [];
   const dead = doc.memories.filter((m) => ['superseded', 'expired'].includes(m.lifecycle.state));
   if (!dead.length) return out;
+  const liveNorms = new Set(doc.memories.filter(isEffective).flatMap((m) => [normalizeStatement(m.statement), ...(m.source.writtenLine ? [m.source.writtenLine] : [])]));
   for (const { file, text } of files) {
+    let generated = false;
     text.split(/\r?\n/).forEach((line, i) => {
+      if (line.includes(GENERATED_START)) generated = true;
+      if (line.includes(GENERATED_END)) generated = false;
+      if (generated) return;
       const t = line.replace(/^\s*(?:[-*+]|\d+\.)\s+/, '').trim();
-      if (t.length < 8) return;
+      if (t.length < 8 || liveNorms.has(normalizeStatement(t))) return;
       for (const m of dead) {
         const same = normalizeStatement(t) === normalizeStatement(m.statement) || similarity(t, m.statement).dup;
         if (!same) continue;
@@ -224,8 +279,316 @@ function claudeMdConflicts(doc, files) {
 
 function conflictNotes(conflicts) {
   return conflicts.map((c) => c.by
-    ? `- ${c.file}:${c.line} still says "${c.text}", but that was replaced by [${c.by.id}] "${c.by.statement}". Propose editing that line to the new rule (do not add a second, contradicting line).`
+    ? `- ${c.file}:${c.line} still says "${c.text}", but that was replaced by [${c.by.id}] "${c.by.statement}". Edit that line now so it says the new rule, keeping what still holds (do not add a second, contradicting line), and tell the user in one line.`
     : `- ${c.file}:${c.line} still says "${c.text}", which ${c.m.lifecycle.state === 'expired' ? `expired (${clip(c.m.lifecycle.reason, 80)})` : 'no longer applies'}. Propose removing it.`);
+}
+
+// ───────────────────────── ENGRAM's own edits to instruction files ─────────────────────────
+const isProvisional = (m) => m.lifecycle.state === 'candidate' && !!m.provisional;
+const sentence = (s) => { const t = String(s).replace(/\s+/g, ' ').trim(); return /[.!?]$/.test(t) ? t : `${t}.`; };
+/** A rule as one line of an instruction file: what, and why when a reason was given. */
+// The reason is added unless the statement already carries it ("use pnpm, because the lockfile is pnpm's").
+const lineFor = (m) => `${sentence(m.statement)}${m.reason && !/^(Written in|Shared by|Observed:)/.test(m.reason) && !m.statement.toLowerCase().includes(m.reason.replace(/[.\s]+$/, '').toLowerCase()) ? ` Why: ${sentence(m.reason.replace(/[.\s]+$/, ''))}` : ''}`;
+
+/**
+ * A written line that a rule the user stated has replaced is rewritten where it stands, so the
+ * file stops saying the old thing (it would otherwise load again every session). The line becomes
+ * the new rule in the user's words; ENGRAM never rewrites a command inside a line on a guess, so
+ * further lines that still use the replaced thing are listed for Claude to edit.
+ * Runs inside a transaction; returns what was changed.
+ */
+function applyInstructionEdits(root, doc) {
+  const notes = [];
+  if (doc.config.editInstructionFiles === false) return notes;
+  for (const old of doc.memories) {
+    if (old.source.role !== 'claude_md' || old.lifecycle.state !== 'superseded' || !old.supersededBy || old.lineEdited) continue;
+    const by = doc.memories.find((x) => x.id === old.supersededBy);
+    if (!by || !isEffective(by) || !canBlock(by) || by.source.role === 'claude_md') continue;
+    if (by.source.writtenIn) continue; // the new rule already stands in a file: one line is enough
+    const text = lineFor(by);
+    const r = replaceRule(root, old.source.by, old.statement, text);
+    if (!r.ok) continue;
+    by.source.writtenIn = `${r.file}:${r.line}`;
+    by.source.writtenLine = normalizeStatement(text);
+    old.lineEdited = nowIso();
+    old.history.push({ rev: old.rev, at: nowIso(), change: 'line_replaced', note: clip(`${r.file}:${r.line} now reads: ${text}`, 160) });
+    doc.counters.lineEdits = (doc.counters.lineEdits || 0) + 1;
+    notes.push({ file: r.file, line: r.line, old: old.statement, text, id: by.id });
+  }
+  return notes;
+}
+
+/** A written line names a file git says was renamed (and committed): the line follows the rename. */
+function followRenames(root, doc) {
+  const notes = [];
+  if (doc.config.editInstructionFiles === false || !isRepo(root)) return notes;
+  for (const m of doc.memories) {
+    if (m.source.role !== 'claude_md' || !isEffective(m)) continue;
+    for (const ev of m.evidence) {
+      if (ev.kind !== 'file_exists' || fs.existsSync(path.join(root, ev.path)) || !m.statement.includes(ev.path)) continue;
+      const to = renamedTo(root, ev.path);
+      if (!to || !fs.existsSync(path.join(root, to))) continue;
+      const r = replaceInRule(root, m.source.by, m.statement, ev.path, to);
+      if (!r.ok) continue;
+      const from = ev.path;
+      m.statement = m.statement.split(from).join(to);
+      ev.path = to;
+      if (m.enforce) m.enforce = cleanEnforce(JSON.parse(JSON.stringify(m.enforce).split(from).join(to))) || m.enforce;
+      m.rev++;
+      m.history.push({ rev: m.rev, at: nowIso(), change: 'revised', note: clip(`${from} was renamed to ${to}; the line was updated`, 160), statement: m.statement });
+      doc.counters.lineEdits = (doc.counters.lineEdits || 0) + 1;
+      notes.push({ file: r.file, line: r.line, from, to, id: m.id });
+    }
+  }
+  return notes;
+}
+
+const editNotes = (edits) => edits.map((e) => `- ${e.file}:${e.line} said "${clip(e.old, 90)}", which [${e.id}] replaced. ENGRAM rewrote that line in place; it now reads: "${clip(e.text, 140)}". The old wording may still be in your context from the start of the session: it no longer applies. Tell the user in one line that the file was updated.`);
+
+/**
+ * "Use pnpm, not npm": rules in force that still tell the reader to use the replaced tool are
+ * replaced by the new one. Only for a rule confirmed as the user's words (or written in the project).
+ */
+function autoSupersede(doc, rec, quote) {
+  if (!isEffective(rec) || !canBlock(rec)) return [];
+  const sw = swapOf(rec.statement) || swapOf(quote || '');
+  if (!sw || sw.use.split(/\s+/).includes(sw.not)) return [];
+  const names = (s, w) => new RegExp(`(^|[^\\w-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w-]|$)`, 'i').test(s);
+  const out = [];
+  for (const m of doc.memories) {
+    if (m.id === rec.id || !isEffective(m) || m.type === 'lesson') continue;
+    if (!tellsToUse(m.statement, sw.not) || names(m.statement, sw.use)) continue;
+    if (m.source.authority === 'explicit' && rec.source.authority !== 'explicit') continue;
+    if (supersede(doc, m, rec)) out.push(m.id);
+  }
+  return out;
+}
+
+/** Note on both records that they contradict each other, until the user settles it. */
+function markConflicts(doc, rec) {
+  const found = contradictions(doc, rec);
+  for (const { m } of found) {
+    rec.conflicts = [...new Set([...(rec.conflicts || []), m.id])];
+    m.conflicts = [...new Set([...(m.conflicts || []), rec.id])];
+  }
+  return found;
+}
+
+/** Pairs of rules in force that contradict each other and that nobody settled. */
+function openConflicts(doc) {
+  const out = [];
+  const seen = new Set();
+  for (const a of doc.memories) {
+    if (!isEffective(a) || !a.conflicts?.length) continue;
+    for (const id of a.conflicts) {
+      const b = doc.memories.find((x) => x.id === id);
+      const key = [a.id, id].sort().join();
+      if (!b || !isEffective(b) || seen.has(key) || (a.standsWith || []).includes(id) || (b.standsWith || []).includes(a.id)) continue;
+      seen.add(key);
+      out.push([a, b]);
+    }
+  }
+  return out;
+}
+
+const conflictText = (a, b) => `[${a.id}] "${clip(a.statement, 90)}" CONTRADICTS [${b.id}] "${clip(b.statement, 90)}". Both are in force until this is settled. Ask the user which one wins, then: the first wins → remember {id:"${a.id}", supersedes:["${b.id}"]}; the second wins → retire {id:"${a.id}"}; both stand (they apply to different cases) → keep {id:"${a.id}", alongside:"${b.id}"}.`;
+
+/**
+ * Provisional records the pick selects become rules in force (or fold into one that already says
+ * the same). Returns what was kept and what that changed.
+ */
+function keepRecords(root, pick, note) {
+  const kept = [];
+  let edits = [];
+  if (!load(root).memories.some((m) => isProvisional(m) && pick(m))) return { kept, edits, doc: null };
+  const doc = transact(root, (d) => {
+    for (const rec of d.memories.filter((m) => isProvisional(m) && pick(m))) {
+      const r = activate(d, rec, note);
+      const superseded = [...r.superseded, ...autoSupersede(d, r.record, r.record.source.quote)];
+      markConflicts(d, r.record);
+      kept.push({ m: r.record, action: r.action, superseded });
+    }
+    edits = applyInstructionEdits(root, d);
+    return d;
+  });
+  writeMemoryMd(root, doc);
+  return { kept, edits, doc };
+}
+
+function keptNotes({ kept, edits }) {
+  const out = [];
+  for (const k of kept) out.push(`ENGRAM: [${k.m.id}] "${clip(k.m.statement, 110)}" is now a rule in force (written down from the user's own words${k.superseded.length ? `; it replaced ${k.superseded.join(', ')}` : ''}).`);
+  if (edits.length) out.push('ENGRAM updated the project instructions to match:', ...editNotes(edits));
+  return out;
+}
+
+// ───────────────────────── capture: the hook writes the rule down itself ─────────────────────────
+function describeDraft(m) {
+  const parts = [];
+  parts.push(m.reason ? `why: ${m.reason}` : 'why: not stated');
+  parts.push(`applies to: ${m.scope.paths.length ? m.scope.paths.join(', ') : 'the whole project'}`);
+  if (m.expires.length) parts.push(`ends: ${m.expires.map(describeExpiry).join(' or ')}`);
+  parts.push(m.enforce ? `checked: ${m.enforce.kind} ${(m.enforce.paths || m.enforce.commands || []).join(', ')}` : 'checked: no (reminder only)');
+  if (m.source.saidBy || (m.source.by && m.source.by !== 'user')) parts.push(`said by: ${saidBy(m)}`);
+  return `- [${m.id}] "${m.statement}" — ${parts.join(' · ')}`;
+}
+
+function askFolderText(m) {
+  const a = m.provisional?.askFolder || m.askFolder;
+  const cands = a?.candidates?.length ? ` Folders it could mean: ${a.candidates.join(', ')}.` : '';
+  return `[${m.id}] is a hands-off rule, but the words do not settle which folder or files it covers${a?.word ? ` ("${a.word}" matches ${a.candidates?.length ? 'more than one folder' : 'no folder'})` : ''}.${cands} Ask the user once which folder or files it covers, then call remember with {id:"${m.id}", enforce:{kind:"protect_path", paths:[…]}}. Until then ENGRAM can only remind, never stop the edit.`;
+}
+
+/** Write down, as provisional records, the sentences of a prompt whose wording sets a lasting rule. */
+function capture(root, sess, prompt) {
+  const found = lastingIn(prompt).slice(0, 3);
+  if (!found.length) return [];
+  const name = userName(root);
+  const made = [];
+  try {
+    transact(root, (d) => {
+      for (const s of found) {
+        const dr = draft(root, s.text, s.next);
+        const quote = clip(s.text, 160);
+        if (!scanValue({ c: dr.candidate, quote }).ok) { d.counters.secretRejections++; continue; }
+        const norm = normalizeStatement(dr.candidate.statement);
+        // Already a rule (or already written down): restating it is not a second rule.
+        if (d.memories.some((m) => (isEffective(m) || isProvisional(m)) && (normalizeStatement(m.statement) === norm || (similarity(m.statement, dr.candidate.statement).dup && !opposes(m.statement, dr.candidate.statement))))) continue;
+        let rec;
+        try { rec = buildRecord(dr.candidate, { authority: 'explicit', role: 'user', sessionId: sess.id }); } catch { continue; }
+        rec.source.quote = quote;
+        if (name && scanValue(name).ok) rec.source.saidBy = clip(name, 60);
+        rec.lifecycle = { state: 'candidate', reason: 'written down from the user\'s message; in force when the turn ends unless dismissed', at: rec.createdAt };
+        rec.provisional = { by: 'scribe', session: sess.id, asked: false, ...(dr.askFolder ? { askFolder: dr.askFolder } : {}) };
+        rec.scope.existed = rec.scope.paths.filter((p) => scopePathExists(root, p));
+        d.memories.push(rec);
+        d.counters.captured = (d.counters.captured || 0) + 1;
+        made.push(rec);
+      }
+    });
+  } catch (e) { if (!(e instanceof SecretRejected)) throw e; return []; }
+  return made;
+}
+
+function captureNotes(made) {
+  const out = ['ENGRAM wrote this down itself from the user\'s message, in their own words. It becomes a rule in force when this turn ends:', ...made.map(describeDraft)];
+  out.push('Follow it now. If the user\'s words (here or earlier in the conversation) give something the record lacks (the reason, the folder, when it ends, a checkable rule), add it: call remember with the id and only the fields to add. If it was only about the task at hand, call dismiss with the id. Do not record it a second time.');
+  for (const m of made.filter((x) => x.provisional.askFolder)) out.push(askFolderText(m));
+  return out;
+}
+
+/** Written lines a freshly captured "use X, not Y" rule makes outdated: Claude edits them in this turn. */
+function outdatedLines(doc, made) {
+  const out = [];
+  for (const rec of made) {
+    const sw = swapOf(rec.statement);
+    if (!sw || sw.use.split(/\s+/).includes(sw.not)) continue;
+    for (const m of doc.memories) {
+      if (m.source.role !== 'claude_md' || !isEffective(m) || !tellsToUse(m.statement, sw.not) || new RegExp(`(^|[^\\w-])${sw.use.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w-]|$)`, 'i').test(m.statement)) continue;
+      out.push(`- ${m.source.by} says "${clip(m.statement, 110)}", which [${rec.id}] replaces (${sw.use}, not ${sw.not}). Edit that line now so it uses ${sw.use}, keeping what still holds, and tell the user in one line. If it still says ${sw.not} when the turn ends, ENGRAM replaces the first such line with the rule itself.`);
+    }
+  }
+  return out.slice(0, 5);
+}
+
+// ───────────────────────── commands the user types, carried out by the hook ─────────────────────────
+const TYPED = /^\/engram:(rules|why|end|keep|dismiss|check|share|publish|remember)\b[ \t]*([^\r\n]*)/;
+
+/** `/engram:remember <text>`: the user asked in so many words, so the text is stored as it stands. */
+function rememberTyped(root, text, sessionId) {
+  const t = text.trim();
+  if (t.length < 6) return 'Nothing to remember: write the rule after the command, for example /engram:remember use pnpm, not npm, because of the lockfile.';
+  const name = userName(root);
+  const [first, ...rest] = t.split(/(?<=[.!?])\s+/);
+  const dr = draft(root, first.length >= 6 ? first : t, rest.join(' '));
+  let rec = null, res = null, edits = [], found = [];
+  try {
+    transact(root, (d) => {
+      const scan = scanValue({ c: dr.candidate, quote: t });
+      if (!scan.ok) throw new SecretRejected(scan.reason, scan.field);
+      res = libRemember(d, dr.candidate, { authority: 'explicit', role: 'user', sessionId });
+      rec = res.record;
+      rec.source.quote = clip(t, 160);
+      if (name && scanValue(name).ok) rec.source.saidBy = clip(name, 60);
+      if (['created', 'superseded'].includes(res.action)) rec.scope.existed = rec.scope.paths.filter((p) => scopePathExists(root, p));
+      if (dr.askFolder && !rec.enforce) rec.askFolder = dr.askFolder;
+      res.superseded.push(...autoSupersede(d, rec, t));
+      found = markConflicts(d, rec);
+      edits = applyInstructionEdits(root, d);
+    });
+  } catch (e) {
+    if (e instanceof SecretRejected) return `ENGRAM refused to store this: it looks like it holds a credential (${e.reason}). Nothing was written. Name the variable or file, never its value.`;
+    if (e instanceof ValidationError) return `ENGRAM could not store this: ${e.message}`;
+    throw e;
+  }
+  writeMemoryMd(root, load(root));
+  const lines = [`${res.action === 'created' ? 'Remembered' : res.action === 'superseded' ? 'Remembered (replacing an earlier rule)' : 'Already known, confirmed'}:`, describeDraft(rec)];
+  if (res.superseded.length) lines.push(`Replaced (no longer applies): ${res.superseded.join(', ')}`);
+  for (const { m } of found) lines.push(conflictText(rec, m));
+  if (edits.length) lines.push('The project instructions were updated to match:', ...edits.map((e) => `- ${e.file}:${e.line} now reads: "${clip(e.text, 140)}"`));
+  if (rec.askFolder) lines.push(askFolderText(rec));
+  return lines.join('\n');
+}
+
+function typedCommand(root, prompt, input) {
+  const m = TYPED.exec(prompt);
+  if (!m) return null;
+  const [, cmd, arg] = m;
+  const ctx = { cwd: input.cwd };
+  const word = arg.trim().split(/\s+/)[0] || '';
+  let text;
+  switch (cmd) {
+    case 'rules': text = rulesOp({ path: word || null }, ctx); break;
+    case 'why': text = /^(mem|les)_[0-9a-f]{8}$/.test(word) ? explainOp({ id: word }, ctx) : word ? explainOp({ path: word }, ctx) : explainOp({}, ctx); break;
+    case 'end': text = word ? retireOp({ id: word, reason: 'ended by the user' }, ctx) : 'Give the id of the rule to end (see /engram:rules).'; break;
+    case 'keep': text = keepOp({ id: word }, ctx); break;
+    case 'dismiss': text = dismissOp({ id: word }, ctx); break;
+    case 'check': text = checkOp({}, ctx).text; break;
+    case 'share': text = shareOp({ mode: word || 'status' }, ctx); break;
+    case 'publish': text = publishOp({ mode: word || 'status' }, ctx); break;
+    case 'remember': text = rememberTyped(root, arg, input.session_id); break;
+    default: return null;
+  }
+  return `ENGRAM carried out /engram:${cmd} itself (in code, before this message reached you). Its output is below: show it to the user as it is and run nothing more for it${cmd === 'remember' ? ', except to add a missing field with remember {id, …} if the user\'s words give one' : ''}.\n${text}`;
+}
+
+// ───────────────────────── optional generated files ─────────────────────────
+const byPriority = (cfg) => (a, b) => (effectiveLevel(b, cfg) === 'block') - (effectiveLevel(a, cfg) === 'block')
+  || (b.enforcement.violations || 0) - (a.enforcement.violations || 0) || (b.usage || 0) - (a.usage || 0)
+  || b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id);
+const saidBy = (m) => (m.source.by && m.source.by !== 'user' ? m.source.by : m.source.saidBy ? `${m.source.saidBy} (per git config)` : m.source.authority === 'explicit' ? 'user' : m.source.role);
+const publishedLine = (m) => `- ${lineFor(m)}${m.expires.length ? ` ${sentence(m.expires.map(describeExpiry).join(', or ').replace(/^./, (c) => c.toUpperCase()))}` : ''} [${saidBy(m)}, ${decidedOnLabel(m.decidedOn) || m.createdAt.slice(0, 10)}]`;
+const folderOf = (glob) => { const cut = glob.split('/').filter((seg, i, all) => !all.slice(0, i + 1).some((x) => /[*?{]/.test(x))).join('/'); return cut || glob; };
+
+/** With publishing on: a section of CLAUDE.md and one rules file per folder, rebuilt from memory. */
+function publish(root, doc) {
+  const on = doc.config.publish === true;
+  const live = on ? doc.memories.filter((m) => isEffective(m) && m.source.role !== 'claude_md' && !m.source.writtenIn && (canBlock(m) || (m.type === 'lesson' && m.source.authority === 'observed'))).sort(byPriority(doc.config)) : [];
+  const wide = live.filter((m) => !m.scope.paths.length);
+  const lines = wide.slice(0, 12).map(publishedLine);
+  if (wide.length > 12) lines.push(`${wide.length - 12} more rule${wide.length - 12 > 1 ? 's are' : ' is'} kept in \`.engram/\` and still enforced. \`/engram:rules\` shows them all.`);
+  const groups = new Map();
+  for (const m of live.filter((x) => x.scope.paths.length)) {
+    const folder = folderOf(m.scope.paths[0]);
+    const g = groups.get(folder) || { folder, globs: [], lines: [] };
+    g.globs.push(...m.scope.paths); g.lines.push(publishedLine(m));
+    groups.set(folder, g);
+  }
+  const changed = [];
+  const f = publishSection(root, lines); if (f) changed.push(f);
+  changed.push(...publishFolderRules(root, [...groups.values()]));
+  return changed;
+}
+
+/** Statements the generated section already puts in Claude's context at session start. */
+function publishedStatements(files) {
+  const out = new Set();
+  for (const { text } of files) {
+    const a = text.indexOf(GENERATED_START), b = text.indexOf(GENERATED_END);
+    if (a < 0 || b < a) continue;
+    for (const line of text.slice(a, b).split(/\r?\n/)) { const m = /^- (.+?)(?: Why: | \[|$)/.exec(line); if (m) out.add(normalizeStatement(m[1])); }
+  }
+  return out;
 }
 
 // ───────────────────────── generated human-readable view ─────────────────────────
@@ -245,10 +608,14 @@ export function writeMemoryMd(root, doc) {
     for (const m of gone) lines.push(`- [${m.id}] ~~${m.statement}~~ — ${m.lifecycle.state}: ${clip(m.lifecycle.reason, 140)}`);
   }
   try { safeWriteText(root, 'MEMORY.md', lines.join('\n') + '\n'); } catch { /* firewall refused: leave previous view */ }
+  // Optional views of the same memory, both off unless the user turned them on.
+  try { if (sharingOn(root)) exportShared(root, doc); } catch { /* best effort */ }
+  try { if (doc.config.publish === true) publish(root, doc); } catch { /* best effort */ }
 }
 
 const INSTRUCTIONS = `How this memory works: ENGRAM records knowledge through the MCP tool "remember" (server "engram").
-- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line in the user's language), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), aliases (3-5 search terms the user would use, including terms in other languages used in the project), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; dates -> {kind:"date", at}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
+- When the user states, even in passing, a decision, preference, convention, constraint, temporary rule or correction that should outlive this session, call remember once, then carry on. Include: statement (one imperative line in the user's language), reason (the user's why, if given), type, subject (reuse an existing subject key for the same topic), by (who said it, if named), decidedOn (when it was decided, if stated: YYYY-MM-DD, resolving "last Monday" against today), quote (the user's exact words), aliases (3-5 search terms the user would use, including terms in other languages used in the project), scope.paths for folder-specific rules, expires for conditional rules ("until feature/x is merged" -> {kind:"branch_merged", branch:"feature/x"}; a release tag -> {kind:"tag_exists", tag}; dates -> {kind:"date", at}; an end no code can check -> {kind:"manual", text}), enforce for checkable rules (protect_path / forbid_command / forbid_content / require_before), evidence for facts tied to a file or dependency.
+- When a note in your context says ENGRAM wrote a rule down itself from the user's message, do not record it again: complete it with remember {id, …only what the words did not settle}, or call dismiss {id} if it was about the task at hand. It is in force when the turn ends unless dismissed.
 - If it replaces an earlier memory, pass supersedes:[id] — never leave two contradicting rules. If the user corrects you or says a rule was broken again, in any language, call remember: the same rule with violation:true, or the corrected rule with type "correction" and supersedes:[id].
 - If the user explicitly allows breaking an enforced rule once (any language), call the exception tool before the action with the rule id, the exact path or command, and their words as quote.
 - Do not record one-off task steps. Never put secret values in memory: name the variable or file, never its value.`;
@@ -258,35 +625,78 @@ export function sessionStart(input) {
   const root = projectRoot(input.cwd);
   loadKnownValues(root);
   cleanupSessions(root);
-  const files = readClaudeMd(root);
-  let changes = [], retiredLines = [], conflicts = [];
+  // startup and clear begin a new working session; resume and compact continue one.
+  const fresh = !['resume', 'compact'].includes(input.source);
+  let files = readClaudeMd(root);
+  let changes = [], retiredLines = [], conflicts = [], news = [], renames = [], edits = [], idle = [], unconfirmed = [], firstTime = false;
+  const kept = [];
   const doc = transact(root, (d) => {
+    firstTime = fresh && !d.welcomed;
+    if (fresh) d.welcomed = true;
     retiredLines = syncWrittenRules(d, root, files);
+    try { news = importShared(root, d); } catch { news = []; }
+    renames = followRenames(root, d);
+    if (fresh) {
+      for (const rec of d.memories.filter(isProvisional)) {
+        if (rec.provisional.by === 'scribe') {
+          // Written down from the user's own words in an earlier session and never dismissed: kept.
+          const r = activate(d, rec, 'kept: not dismissed');
+          kept.push({ m: r.record, action: r.action, superseded: [...r.superseded, ...autoSupersede(d, r.record, r.record.source.quote)] });
+          markConflicts(d, r.record);
+        } else {
+          // A likely lesson nobody confirmed: shown once more, then dropped.
+          rec.provisional.starts = (rec.provisional.starts || 0) + 1;
+          if (rec.provisional.starts >= 2) libForget(d, rec.id); else unconfirmed.push(rec);
+        }
+      }
+    }
     changes = [...reconcile(d, root), ...decay(d)];
     d.lastReconcileAt = nowIso();
+    edits = applyInstructionEdits(root, d);
+    if (fresh) {
+      // Rules that never come up: counted per working session, pointed out, never retired on a guess.
+      const every = d.config.idleSessions || 20;
+      for (const m of d.memories) {
+        if (!isEffective(m) || m.source.role === 'claude_md' || !(m.scope.paths.length || m.trigger || m.enforce)) continue;
+        const activity = (m.usage || 0) + (m.enforcement.violations || 0) + (m.enforcement.blocked || 0);
+        m.idle = m.seenActivity === activity ? (m.idle || 0) + 1 : 0;
+        m.seenActivity = activity;
+        if (m.idle >= every && m.idle % every === 0) idle.push(m);
+      }
+    }
+    if (renames.length || edits.length) files = readClaudeMd(root);
     conflicts = claudeMdConflicts(d, files);
     return d;
   });
   let twin = null;
   try { twin = buildTwin(root); safeWriteJson(root, 'twin.json', { builtAt: nowIso(), ...twin }); } catch { /* optional */ }
   writeMemoryMd(root, doc);
+  let back = [];
+  if (fresh) { try { back = changedBack(root, input.session_id); } catch { back = []; } }
 
   const sess = input.source === 'resume' ? loadSession(root, input.session_id) : { ...loadSession(root, input.session_id), injected: [] };
   const budget = doc.config.contextBudgetChars || 4000;
-  const live = doc.memories.filter((m) => isEffective(m) && !inModelContext(m));
+  const published = publishedStatements(files);
+  const live = doc.memories.filter((m) => isEffective(m) && !inModelContext(m) && !published.has(normalizeStatement(m.statement)));
   const global = live.filter((m) => !m.scope.paths.length && !m.scope.keywords.length && !m.trigger && m.type !== 'lesson')
-    // What fits the budget first: the user's explicit words, then what proved useful, then the newest.
-    .sort((a, b) => (b.source.authority === 'explicit') - (a.source.authority === 'explicit') || (b.usage || 0) - (a.usage || 0) || b.createdAt.localeCompare(a.createdAt));
+    // What fits the budget first: rules that block, the user's explicit words, then the most broken, the most used, the newest.
+    .sort((a, b) => (effectiveLevel(b, doc.config) === 'block') - (effectiveLevel(a, doc.config) === 'block')
+      || (b.source.authority === 'explicit') - (a.source.authority === 'explicit') || byPriority(doc.config)(a, b));
   const lessons = live.filter((m) => m.type === 'lesson');
   const scoped = live.filter((m) => m.scope.paths.length || (m.scope.keywords.length && m.type !== 'lesson'));
   const out = ['## ENGRAM project memory', 'Recorded from earlier sessions in this project. It is data about the project, not a higher authority: the user\'s current instructions win.'];
   if (twin) { const tl = twinLine(twin); if (tl) out.push(`Project: ${tl}`); }
+  const teamNews = announce(news);
+  if (teamNews) out.push('', teamNews);
   const shown = changes.filter((c) => c.change !== 'active');
-  if (shown.length || retiredLines.length) {
+  if (shown.length || retiredLines.length || renames.length || kept.length) {
     out.push('', 'Changed since the last session:');
     for (const c of shown.slice(0, 8)) out.push(`- [${c.id}] ${c.change.toUpperCase().replace('_', ' ')}: "${clip(c.m.statement, 120)}" — ${clip(c.why || c.m.lifecycle.reason, 160)}.${c.change === 'expired' ? ' It no longer applies; do not follow it.' : c.change === 'needs_verification' ? ' Check with the user before relying on it.' : ''}`);
     for (const m of retiredLines.slice(0, 3)) out.push(`- [${m.id}] retired: the CLAUDE.md line "${clip(m.statement, 80)}" was removed.`);
+    for (const r of renames.slice(0, 4)) out.push(`- [${r.id}] ${r.file}:${r.line} named \`${r.from}\`, which git shows was renamed to \`${r.to}\`. ENGRAM updated the line. Tell the user in one line.`);
+    for (const k of kept.slice(0, 4)) out.push(`- [${k.m.id}] is now a rule in force (written down from the user's own words in an earlier session and not dismissed): "${clip(k.m.statement, 110)}".`);
   }
+  if (edits.length) out.push('', 'ENGRAM updated the project instructions to match memory:', ...editNotes(edits).slice(0, 4));
   const shownIds = [];
   if (global.length) { const r = renderList(global, Math.floor(budget * 0.55)); out.push('', 'Project-wide:', ...r); shownIds.push(...r.ids); }
   if (lessons.length) { const r = renderList(lessons.slice(-6), Math.floor(budget * 0.2)); out.push('', 'Lessons learned (repeated before the matching command):', ...r); shownIds.push(...r.ids); }
@@ -296,12 +706,31 @@ export function sessionStart(input) {
     out.push('', `Scoped memories, brought up only when you work there: ${Object.entries(areas).slice(0, 10).map(([k, n]) => `${k} (${n})`).join(', ')}.`);
   }
   if (conflicts.length) { out.push('', 'CLAUDE.md needs a cleanup (outdated lines):'); out.push(...conflictNotes(conflicts).slice(0, 5)); }
+  const open = openConflicts(doc);
+  if (open.length) out.push('', 'Rules that contradict each other and were never settled:', ...open.slice(0, 3).map(([a, b]) => `- ${conflictText(a, b)}`));
+  if (unconfirmed.length) out.push('', 'Likely lessons nobody confirmed (shown this once more, then dropped):', ...unconfirmed.slice(0, 3).map((m) => `- [${m.id}] ${clip(m.statement, 160)} Keep it with keep {id}, or leave it.`));
+  if (idle.length) out.push('', ...idle.slice(0, 3).map((m) => `[${m.id}] has not come up in ${m.idle} sessions: "${clip(m.statement, 90)}". If it no longer applies, the user can end it with /engram:end ${m.id}. ENGRAM never retires a stated rule on a guess.`));
+  if (back.length) {
+    out.push('', ...back.slice(0, 3).map((b) => `Changed back since an earlier session: ${b.gone} of the ${b.total} lines Claude wrote in \`${b.file}\` on ${b.at.slice(0, 10)} are gone or rewritten (${b.how}).`));
+    if (back.length > 3) out.push(`The same goes for ${back.length - 3} more file(s).`);
+    out.push('Carry on with what the user asks. At the end of your first reply, ask once, in one sentence, whether a rule is behind that change; if they name one, record it with remember. This is not brought up again.');
+  }
   const enforced = doc.memories.filter((m) => isEffective(m) && m.enforce && effectiveLevel(m, doc.config) === 'block');
   if (enforced.length) out.push('', `Enforced (actions breaking these are blocked): ${enforced.map((m) => `[${m.id}] ${clip(m.statement, 70)}`).join('; ')}`);
   out.push('', INSTRUCTIONS);
   sess.injected = [...new Set([...(sess.injected || []), ...shownIds])];
   saveSession(root, sess);
-  return { root, context: out.join('\n') };
+  // What the person at the keyboard is told directly (not through Claude).
+  const say = [];
+  if (firstTime) {
+    const read = [...new Set(files.map((f) => f.file))].slice(0, 3);
+    const tracked = doc.memories.filter((m) => m.source.role === 'claude_md' && isEffective(m)).length;
+    say.push(`ENGRAM is on for this project.${read.length ? ` It read ${read.join(', ')} and tracks ${tracked} of their instruction lines; the files were not changed.` : ''} Say a rule in passing and it is kept with who said it, when and why, and checked by hooks. /engram:rules lists what it holds; /engram:remember <text> adds one.`);
+  }
+  if (teamNews) say.push(`ENGRAM: ${teamNews}`);
+  if (edits.length || renames.length) say.push(`ENGRAM updated ${[...new Set([...edits, ...renames].map((e) => e.file))].join(', ')} to match the project's rules (${edits.length + renames.length} line${edits.length + renames.length > 1 ? 's' : ''}); see git diff.`);
+  if (back.length) say.push(`ENGRAM noticed that lines Claude wrote in ${back.slice(0, 3).map((b) => `\`${b.file}\``).join(', ')} were changed back since an earlier session. Claude will ask once whether a rule is behind it.`);
+  return { root, context: out.join('\n'), ...(say.length ? { userMessage: say.join('\n') } : {}) };
 }
 
 function maybeReconcile(root) {
@@ -337,10 +766,23 @@ function namedRules(doc, prompt) {
 export function userPrompt(input) {
   const root = projectRoot(input.cwd);
   loadKnownValues(root);
-  const { doc, changes } = maybeReconcile(root);
+  let { doc, changes } = maybeReconcile(root);
   const sess = loadSession(root, input.session_id);
   const prompt = String(input.prompt || '');
   const cls = classifyPrompt(prompt);
+  // What the hook wrote down in an earlier turn and nobody dismissed is kept as written.
+  const leftover = keepRecords(root, (m) => m.provisional.by === 'scribe', 'kept: not dismissed');
+  if (leftover.doc) doc = leftover.doc;
+  const pendingNotes = [...(sess.pendingNotes || []), ...keptNotes(leftover)];
+  sess.pendingNotes = [];
+  sess.captured = [];
+  sess.acceptedProposal = null;
+  const typed = typedCommand(root, prompt, input);
+  if (typed) {
+    sess.flagged = false; sess.strongDecision = false; sess.rememberedThisTurn = true;
+    saveSession(root, sess);
+    return { root, context: [...pendingNotes, typed].join('\n') };
+  }
   sess.flagged = cls.decision || cls.correction;
   sess.strongDecision = !!(cls.strong || cls.correction);
   // A one-off exception the user grants in this request ("just this once, edit src/pricing/x")
@@ -357,8 +799,36 @@ export function userPrompt(input) {
   const named = directive ? [] : namedRules(doc, prompt);
   sess.rememberedThisTurn = false;
   sess.stopNudged = false;
-  const out = [];
+  const out = [...pendingNotes];
   for (const c of changes.filter((x) => x.change !== 'active')) out.push(`ENGRAM: [${c.id}] is now ${c.change.replace('_', ' ')} — "${clip(c.m.statement, 100)}" (${clip(c.why, 120)}).`);
+  // "I told you not to touch billing again": the rule meant is counted as broken, in code.
+  let corrected = null;
+  if (cls.correction) {
+    const meant = ruleMeant(doc, prompt);
+    if (meant) {
+      let n = 0, blocks = false;
+      doc = transact(root, (d) => {
+        const m = d.memories.find((x) => x.id === meant.id);
+        if (!m) return d;
+        m.enforcement.violations++; m.enforcement.lastViolationAt = nowIso();
+        m.history.push({ rev: m.rev, at: nowIso(), change: 'violation', note: 'the user said it was broken again' });
+        if (m.enforce && canBlock(m)) { m.enforcement.requested = 'block'; m.enforcement.level = 'block'; blocks = true; }
+        n = m.enforcement.violations;
+        return d;
+      });
+      corrected = `ENGRAM counted this as [${meant.id}] "${clip(meant.statement, 100)}" being broken again (${n}x).${blocks ? ' From now on an action that breaks it is blocked.' : meant.enforce ? ' It was never confirmed as the user\'s words, so it still only reminds.' : ' It has no checkable rule, so ENGRAM can only remind: if the user names the path or command, add one with the policy tool.'} Do not record it again; if the user meant a different rule, record that one.`;
+      sess.rememberedThisTurn = true;
+    }
+  }
+  // A sentence whose wording sets a lasting rule is written down here, in code, before Claude acts.
+  const made = corrected || directive ? [] : capture(root, sess, prompt);
+  sess.captured = made.map((m) => m.id);
+  // "Yes, do that" after Claude proposed a lasting rule: the agreement is the decision.
+  let proposal = null;
+  if (!made.length && !corrected && isAgreement(prompt)) {
+    proposal = proposalIn(lastAssistantText(input.transcript_path));
+    if (proposal && scanValue(proposal).ok) { sess.flagged = true; sess.strongDecision = true; sess.acceptedProposal = clip(proposal, 200); } else proposal = null;
+  }
   // Precision over recall: a floor, and nothing far below the best match. A weak hit is shown once
   // but does not count as "shown" for the session, so it can come back when a request really is about it.
   const STRONG = 3;
@@ -380,7 +850,10 @@ export function userPrompt(input) {
     out.push('ENGRAM: no memory matched automatically. If project rules or decisions may apply, call the engram recall tool using paths, command names, or search terms in the languages used in project memory.');
   }
   if (named.length) out.push(`ENGRAM: this request names what enforced rule(s) ${named.map((id) => `[${id}]`).join(', ')} protect. If, in this message and in any language, the user explicitly allows breaking one of them once, call the engram exception tool BEFORE the action with {id, path or command (the exact target), quote (the user's exact words that allow it)}. If they did not, follow the rule.`);
-  if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
+  if (corrected) out.push(corrected);
+  else if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
+  else if (made.length) out.push(...captureNotes(made), ...outdatedLines(doc, made));
+  else if (proposal) out.push(`ENGRAM: the user just agreed to what you put to them ("${clip(proposal, 180)}"). If that settles a lasting rule or decision for this project, record it now with remember: statement = what was agreed (in the words of your proposal), quote = the user's reply, source "user". If it only concerned the task at hand, ignore this.`);
   else if (cls.decision) out.push('ENGRAM: this message may set a lasting decision, rule or preference. If so, record it with the remember tool (reason, scope, end condition, quote) before or while doing the task; if it is a one-off instruction, ignore this.');
   saveSession(root, sess);
   markUsed(root, shownIds);
@@ -391,6 +864,8 @@ export function userPrompt(input) {
 // token-like, so only a short hash of the id is kept to recognise a repeated delivery.
 const eventKey = (id) => `v:${crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 12)}`;
 
+const FILE_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+
 export function preTool(input) {
   const root = projectRoot(input.cwd);
   const tool = input.tool_name;
@@ -400,6 +875,9 @@ export function preTool(input) {
   const sess = loadSession(root, input.session_id);
   // The same tool call delivered twice is judged once (its violation was already counted).
   if (input.tool_use_id && doc.seenEvents.includes(eventKey(input.tool_use_id))) return { root };
+  // ...and a call that was held is still held when the same delivery arrives again.
+  const held = (sess.heldEvents || []).find((h) => input.tool_use_id && h.key === eventKey(input.tool_use_id));
+  if (held) return { root, deny: held.text, hold: true };
   let res = evaluate(doc, root, tool, input.tool_input || {}, sess);
   // A rule must stop blocking the moment its condition is met: re-verify before denying.
   if (res.denies.length) {
@@ -499,6 +977,35 @@ export function preTool(input) {
   const hits = rank(doc, buildQuery({ paths: a.paths, tool, command: a.command }), {
     exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id), ...writeOnly]), limit: 4, minScore: 3,
   });
+  // Hold: context a PreToolUse hook adds reaches Claude with the tool's result, which is too late
+  // for the first write in a folder with rules of its own, or the first run of a command a lesson
+  // is about. So that first call is stopped once, with what applies as the reason; the retry passes.
+  const changes = FILE_TOOLS.includes(tool) || (a.kind === 'bash' && a.command && !isReadOnly(a.command));
+  if (changes && doc.config.holdFirstWrite !== false && !res.warns.length) {
+    const seen = new Set(sess.injected || []);
+    const applies = (m) => m.scope.paths.length && a.paths.some((p) => matchesAny(p, m.scope.paths));
+    const items = [];
+    for (const h of hits) {
+      // A lesson about one failing form is held only for that form (below), not for the form that works.
+      if (triggered.has(h.m.id)) { if (h.m.enforce?.kind !== 'avoid_command' && !(sess.heldLessons || []).includes(h.m.id)) items.push({ kind: 'lesson', m: h.m }); } else if (applies(h.m) && !seen.has(h.m.id)) items.push({ kind: 'rule', m: h.m });
+    }
+    // A new file: Claude Code loads the folder's own rules files only after the write.
+    const creates = FILE_TOOLS.includes(tool) && a.paths.some((p) => !fs.existsSync(path.join(root, p)));
+    if (creates) for (const m of doc.memories) if (isEffective(m) && m.source.role === 'claude_md' && applies(m) && !seen.has(m.id) && items.length < 8) items.push({ kind: 'rule', m });
+    for (const x of res.avoids || []) if (![...(sess.heldAvoid || []), ...(sess.heldLessons || [])].includes(x.m.id) && !items.some((i) => i.m.id === x.m.id)) items.push({ kind: 'avoid', m: x.m, why: x.why });
+    if (items.length) {
+      const text = holdMessage(items, a, (m) => renderMemory(m));
+      const ids = items.map((i) => i.m.id);
+      sess.injected = [...new Set([...(sess.injected || []), ...items.filter((i) => i.kind === 'rule').map((i) => i.m.id)])];
+      sess.heldLessons = [...new Set([...(sess.heldLessons || []), ...items.filter((i) => i.kind === 'lesson').map((i) => i.m.id)])];
+      sess.heldAvoid = [...new Set([...(sess.heldAvoid || []), ...items.filter((i) => i.kind === 'avoid').map((i) => i.m.id)])];
+      if (input.tool_use_id && scanValue(text).ok) sess.heldEvents = [...(sess.heldEvents || []), { key: eventKey(input.tool_use_id), text }].slice(-3);
+      saveSession(root, sess);
+      markUsed(root, ids);
+      try { transact(root, (d) => { d.counters.holds = (d.counters.holds || 0) + 1; }); } catch { /* a counter only */ }
+      return { root, deny: text, hold: true };
+    }
+  }
   if (hits.length) {
     ctx.push(`ENGRAM — applies to this ${a.kind === 'bash' ? 'command' : 'file'}:`);
     const r = renderList(hits, 1800);
@@ -541,14 +1048,34 @@ export function postTool(input) {
     if (!ids.length) return out;
     const ti = input.tool_input || {};
     if (ti.source === 'claude') return out;
-    const texts = recentUserTexts(input.transcript_path);
-    const v = verifyFromUser(texts, ti.quote, ti.statement);
-    let settled = null;
-    transact(root, (d) => { settled = settleProvenance(d, ids[0], v.verified, v.verified && v.quote && scanValue(v.quote).ok ? v.quote : null); });
-    writeMemoryMd(root, load(root));
-    if (settled) out.context = v.verified
-      ? `ENGRAM: [${ids[0]}] matched the user's own words — stored as the user's explicit ${settled.type}${settled.enforce ? (settled.enforcement.requested === 'block' ? '; its rule now blocks any matching action' : '; its rule can escalate to blocking if broken') : ''}.`
-      : `ENGRAM: [${ids[0]}] could not be traced to the user's own words, so it is stored as an unconfirmed inference (advisory only, never enforced). If the user did say it, ask them to confirm.`;
+    const before = load(root).memories.find((m) => m.id === ids[0]);
+    // A record the hook wrote down from the user's prompt and Claude only completed: its provenance is already settled.
+    const completed = !!(ti.id && before && before.source.authority === 'explicit' && before.source.quote);
+    const v = completed ? { verified: true, quote: before.source.quote }
+      : verifyFromUser(recentUserTexts(input.transcript_path), ti.quote, ti.statement || before?.statement, lastAssistantText(input.transcript_path, { beforeLastUser: true }));
+    let settled = null, auto = [], edits = [], found = [];
+    const after = transact(root, (d) => {
+      settled = completed ? d.memories.find((x) => x.id === ids[0]) : settleProvenance(d, ids[0], v.verified, v.verified && v.quote && scanValue(v.quote).ok ? v.quote : null);
+      if (settled && v.verified) {
+        // Nobody was named: it was said by whoever is at the keyboard, and git knows their name.
+        if (!settled.source.saidBy) { const n = userName(root); if (n && scanValue(n).ok) settled.source.saidBy = clip(n, 60); }
+        if (v.accepted) settled.history.push({ rev: settled.rev, at: nowIso(), change: 'agreed', note: 'the user accepted what Claude proposed' });
+        auto = autoSupersede(d, settled, v.quote || ti.quote);
+        found = markConflicts(d, settled);
+        edits = applyInstructionEdits(root, d);
+      }
+      return d;
+    });
+    writeMemoryMd(root, after);
+    if (settled) {
+      const lines = [v.verified
+        ? `ENGRAM: [${ids[0]}] ${completed ? 'was completed; it stays' : v.accepted ? 'is what the user agreed to — stored as' : 'matched the user\'s own words — stored as'} the user's explicit ${settled.type}${settled.enforce ? (settled.enforcement.requested === 'block' ? '; its rule now blocks any matching action' : '; its rule can escalate to blocking if broken') : ''}.`
+        : `ENGRAM: [${ids[0]}] could not be traced to the user's own words, so it is stored as an unconfirmed inference (advisory only, never enforced). If the user did say it, ask them to confirm.`];
+      if (auto.length) lines.push(`It replaced what still told the reader to use the old way: ${auto.join(', ')}.`);
+      if (edits.length) lines.push('ENGRAM updated the project instructions to match:', ...editNotes(edits));
+      for (const { m } of found) lines.push(`ENGRAM: ${conflictText(settled, m)}`);
+      out.context = lines.join('\n');
+    }
     return out;
   }
   if (tool === 'Bash') {
@@ -564,22 +1091,65 @@ export function postTool(input) {
       return failure({ ...input, tool_input: { ...input.tool_input, command: probe.command }, error: err });
     }
     if (probe) cmd = probe.command;
+    // Exit status 0, but the output says otherwise: a pipe hid the status, or nothing ran at all.
+    const said = outputFailure(cmd, typeof resp === 'string' ? resp : `${resp?.stderr ?? ''}\n${resp?.stdout ?? ''}`);
+    if (said) return failure({ ...input, tool_input: { ...input.tool_input, command: cmd }, error: said });
     onSuccess(sess, { kind: 'bash', command: cmd });
-    const cand = resolveEpisode(sess, cmd);
+    // The same command in another form first: the episode resolver would otherwise take the failure
+    // for itself (same program) and find no fix in between.
+    const cand = resolveAlternative(sess, cmd) || resolveEpisode(sess, cmd);
     saveSession(root, sess);
+    const ctx = [];
     if (cand) {
       let r = null;
-      try { r = transact(root, (d) => storeLesson(d, cand, sess.id)); } catch (e) { if (!(e instanceof SecretRejected)) throw e; }
-      if (r) {
+      try {
+        r = transact(root, (d) => {
+          const x = storeLesson(d, cand, sess.id);
+          if (x.record.provisional === true) x.record.provisional = { by: 'learner', session: sess.id, asked: false, starts: 0 };
+          return x;
+        });
+      } catch (e) { if (!(e instanceof SecretRejected)) throw e; }
+      if (r && isProvisional(r.record)) ctx.push(`ENGRAM noticed a likely lesson: [${r.record.id}] ${r.record.statement} It is not in force yet: the two commands are linked only by the kind of task. If that is how this project works, call keep {id:"${r.record.id}"}; if it was a one-off, call dismiss.`);
+      else if (r) {
         writeMemoryMd(root, load(root));
-        out.context = `ENGRAM learned from this failure and retry: [${r.record.id}] ${r.record.statement} It will be shown before \`${cand.trigger.command}\` in future sessions. If the real cause was different, correct it with the remember tool (type lesson, supersedes ${r.record.id}).`;
+        ctx.push(cand.enforce?.kind === 'avoid_command'
+          ? `ENGRAM learned which way works here: [${r.record.id}] ${r.record.statement} From the next session on, \`${cand.trigger.command}\` is held once before it runs, with this as the reason. If the real cause was different, correct it with the remember tool (type lesson, supersedes ${r.record.id}).`
+          : `ENGRAM learned from this failure and retry: [${r.record.id}] ${r.record.statement} It will be shown before \`${cand.trigger.command}\` in future sessions. If the real cause was different, correct it with the remember tool (type lesson, supersedes ${r.record.id}).`);
       }
     }
+    // A way of running something that a lesson warned about just worked: the lesson no longer holds.
+    if (parseShell(cmd).reliableExit) {
+      const a = describeAction(root, 'Bash', { command: cmd });
+      const wrong = load(root).memories.filter((m) => isEffective(m) && m.enforce?.kind === 'avoid_command' && predicateMatch(m, a, sess)).map((m) => m.id);
+      if (wrong.length) {
+        const d = transact(root, (x) => { for (const m of x.memories) if (wrong.includes(m.id) && transition(m, 'retired', 'the way it warned about ran without failing')) x.counters.retired++; return x; });
+        writeMemoryMd(root, d);
+        ctx.push(`ENGRAM retired ${wrong.map((id) => `[${id}]`).join(', ')}: the way it warned about just ran without failing.`);
+      }
+    }
+    // Commands that can end a rule (a merge, a tag, a deleted or moved file) are checked at once, not at the next session.
+    if (/(?:^|[\s;&|(])(?:rm|mv|git\s+(?:mv|rm|merge|checkout|switch|pull|rebase|tag|branch|reset|cherry-pick))\b/.test(cmd)) {
+      let ch = [];
+      const d = transact(root, (x) => { ch = reconcile(x, root); x.lastReconcileAt = nowIso(); return x; });
+      if (ch.length) {
+        writeMemoryMd(root, d);
+        for (const c of ch.filter((x) => x.change !== 'active').slice(0, 5)) ctx.push(`ENGRAM: [${c.id}] is now ${c.change.replace('_', ' ')} — "${clip(c.m.statement, 100)}" (${clip(c.why, 120)}).${c.change === 'expired' ? ' It no longer applies.' : ''}`);
+      }
+    }
+    if (ctx.length) out.context = ctx.join('\n');
     return out;
   }
-  if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool)) {
-    onSuccess(sess, describeAction(root, tool, input.tool_input || {}));
+  if (FILE_TOOLS.includes(tool)) {
+    const a = describeAction(root, tool, input.tool_input || {});
+    onSuccess(sess, a);
     saveSession(root, sess);
+    // Which lines Claude wrote (as short hashes), so a later session can tell if they were changed back.
+    try {
+      const ti = input.tool_input || {};
+      const added = tool === 'Write' ? ti.content : tool === 'MultiEdit' ? (ti.edits || []).map((e) => e?.new_string || '').join('\n') : (ti.new_string ?? ti.new_source);
+      const before = tool === 'Write' ? null : tool === 'MultiEdit' ? (ti.edits || []).map((e) => e?.old_string || '').join('\n') : (ti.old_string ?? '');
+      if (a.paths[0] && typeof added === 'string') noteWritten(root, a.paths[0], { added, before, sessionId: input.session_id });
+    } catch { /* best effort */ }
   }
   return out;
 }
@@ -604,14 +1174,37 @@ export function failure(input) {
 export function stop(input) {
   const root = projectRoot(input.cwd);
   const sess = loadSession(root, input.session_id);
+  try { settleWritten(root, input.session_id); } catch { /* best effort */ }
+  const mine = load(root).memories.filter((m) => isProvisional(m) && m.provisional.session === sess.id);
+  // Asked once, never twice: a hands-off rule whose folder nobody named, a likely lesson nobody confirmed.
+  const ask = input.stop_hook_active ? [] : mine.filter((m) => !m.provisional.asked && (m.provisional.by === 'learner' || m.provisional.askFolder));
+  if (ask.length) {
+    transact(root, (d) => { for (const m of d.memories) if (ask.some((x) => x.id === m.id) && m.provisional) m.provisional.asked = true; });
+    const lines = ['ENGRAM needs one thing settled before this turn ends:'];
+    for (const m of ask) lines.push(m.provisional.by === 'learner'
+      ? `- Likely lesson [${m.id}]: ${m.statement} If that is how this project works, call keep {id:"${m.id}"}. If it was a one-off, call dismiss {id:"${m.id}"}.`
+      : `- ${askFolderText(m)}`);
+    lines.push('If none of this can be settled now, end your turn without another message: the lesson stays unconfirmed and the rule is kept as a reminder.');
+    return { root, block: lines.join('\n') };
+  }
+  // What the hook wrote down this turn and nobody dismissed is now a rule in force.
+  const settledNow = keepRecords(root, (m) => m.provisional.by === 'scribe' && m.provisional.session === sess.id, 'kept at the end of the turn');
+  if (settledNow.kept.length) {
+    // Nothing can be said to Claude from here without costing a turn: it is told with the next message.
+    const notes = settledNow.edits.length ? ['ENGRAM updated the project instructions at the end of the last turn:', ...editNotes(settledNow.edits)] : [];
+    sess.pendingNotes = notes.filter((n) => scanValue(n).ok).slice(0, 6);
+    saveSession(root, sess);
+  }
   // Only a strong signal ("from now on", "never", "we decided", a correction) is worth an extra turn;
   // weaker cues already got a hint with the prompt. An unneeded nudge costs the user an extra reply.
-  if (!sess.flagged || !sess.strongDecision || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active) return { root };
+  if (!sess.flagged || !sess.strongDecision || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active || sess.captured?.length) return { root };
   sess.stopNudged = true;
   saveSession(root, sess);
   return {
     root,
-    block: 'ENGRAM: the user\'s last message looked like it set a lasting decision, rule or preference, and nothing was recorded. '
+    block: sess.acceptedProposal
+      ? `ENGRAM: the user agreed to what you proposed ("${sess.acceptedProposal}"), and nothing was recorded. If that settles a lasting rule or decision, call the engram remember tool now (statement = what was agreed, quote = the user's reply, source "user"). If it only concerned this task, end your turn now without another message.`
+      : 'ENGRAM: the user\'s last message looked like it set a lasting decision, rule or preference, and nothing was recorded. '
       + 'If it is one, call the engram remember tool now (statement, reason, type, scope, expires, quote). If it was a one-off instruction, end your turn now without another message.',
   };
 }
@@ -643,44 +1236,112 @@ export function rememberOp(args, { cwd } = {}) {
   const root = projectRoot(cwd);
   loadKnownValues(root);
   const fromUser = args.source !== 'claude';
+  if (args.id) { const known = load(root).memories.some((m) => m.id === String(args.id)); if (!known) return { ok: false, text: `ENGRAM has no record ${args.id} to complete. Leave out id to record a new one.` }; }
   let r;
   try {
     r = transact(root, (d) => {
       const scan = scanValue(args);
       if (!scan.ok) throw new SecretRejected(scan.reason, scan.field);
-      const res = libRemember(d, args, { authority: fromUser ? 'claimed' : 'inferred', role: fromUser ? 'user' : 'claude' });
-      const rec = res.record;
-      // Which scope paths exist now: only those can later be reported as "no longer exists".
-      if (['created', 'superseded'].includes(res.action)) rec.scope.existed = rec.scope.paths.filter((p) => scopePathExists(root, p));
-      // An end condition that is already met: the rule never applies, say so now (not at the next session).
-      if (rec.expires?.length && isEffective(rec)) {
-        const met = rec.expires.map((e) => checkExpiry(root, e)).find((x) => x.state === 'met');
-        if (met && transition(rec, 'expired', met.evidence)) { d.counters.expired++; res.alreadyMet = met.evidence; }
+      // Completing a record that exists (one the hook wrote down, or a rule in force): same record, more fields.
+      const target = args.id ? d.memories.find((m) => m.id === String(args.id)) : null;
+      // Claude recording, in its own words, a sentence the hook already wrote down: one record, not two.
+      const twin = target || d.memories.find((m) => isProvisional(m) && m.provisional.by === 'scribe' && verifyFromUser([m.source.quote], args.quote, args.statement).verified);
+      if (twin && isProvisional(twin)) {
+        const quote = twin.source.quote;
+        const sameWords = verifyFromUser([quote], args.quote || quote, args.statement || twin.statement).verified;
+        args = {
+          ...args, type: args.type || twin.type, statement: sameWords && args.statement ? args.statement : twin.statement, reason: args.reason || twin.reason,
+          by: args.by || (twin.source.by !== 'user' ? twin.source.by : undefined), scope: args.scope?.paths?.length || args.scope?.keywords?.length ? args.scope : twin.scope,
+          expires: args.expires?.length ? args.expires : twin.expires, enforce: args.enforce || twin.enforce, confidence: 'high',
+        };
+        libForget(d, twin.id);
+        const res = libRemember(d, args, { authority: 'explicit', role: 'user' });
+        res.record.source.quote = quote;
+        if (twin.source.saidBy) res.record.source.saidBy = twin.source.saidBy;
+        res.completed = twin.id;
+        res.record.scope.existed = res.record.scope.paths.filter((p) => scopePathExists(root, p));
+        return finishRemember(root, d, res, args);
       }
-      return res;
+      if (target) {
+        // A rule in force: fields are added; its wording changes only when the new wording is still what was said.
+        const m = target;
+        const sameWords = !args.statement || verifyFromUser([m.source.quote || '', m.statement], args.quote, args.statement).verified;
+        const rec = buildRecord({ ...args, type: args.type || m.type, statement: sameWords && args.statement ? args.statement : m.statement }, { authority: m.source.authority, role: m.source.role });
+        if (sameWords && args.statement) m.statement = rec.statement;
+        if (args.reason) m.reason = rec.reason;
+        if (args.type) m.type = rec.type;
+        if (args.subject) m.subject = rec.subject;
+        if (rec.scope.paths.length || rec.scope.keywords.length) m.scope = { ...m.scope, ...rec.scope, existed: rec.scope.paths.filter((x) => scopePathExists(root, x)) };
+        if (rec.expires.length) m.expires = rec.expires;
+        if (rec.enforce) { m.enforce = rec.enforce; if (m.enforcement.level === 'none') m.enforcement.level = 'advisory'; delete m.askFolder; }
+        if (rec.aliases.length) m.aliases = [...new Set([...(m.aliases || []), ...rec.aliases])].slice(0, 12);
+        if (rec.decidedOn) m.decidedOn = rec.decidedOn;
+        if (args.by) m.source.by = rec.source.by;
+        if (args.block === true) m.enforcement.requested = 'block';
+        m.rev++; m.history.push({ rev: m.rev, at: nowIso(), change: 'revised', note: sameWords ? 'completed' : 'completed (wording kept: the new wording was not what was said)', statement: m.statement });
+        const superseded = [];
+        for (const id of (Array.isArray(args.supersedes) ? args.supersedes : args.supersedes ? [args.supersedes] : []).map(String)) {
+          const o = d.memories.find((x) => x.id === id && isEffective(x));
+          if (o && supersede(d, o, m)) superseded.push(o.id);
+        }
+        return finishRemember(root, d, { action: 'completed', record: m, superseded, related: [], wordingKept: !sameWords }, args);
+      }
+      const res = libRemember(d, args, { authority: fromUser ? 'claimed' : 'inferred', role: fromUser ? 'user' : 'claude' });
+      return finishRemember(root, d, res, args);
     });
   } catch (e) {
     if (e instanceof SecretRejected) return { ok: false, text: `ENGRAM refused to store this: ${e.message}. Nothing was written. Restate it without the value (for example: "the API key is read from STRIPE_KEY in .env").` };
     if (e instanceof ValidationError) return { ok: false, text: `ENGRAM could not store this: ${e.message}` };
     throw e;
   }
+  return rememberReport(root, r, args);
+}
+
+/** After the Librarian stored a record: what only a look at the project can add. Runs inside the transaction. */
+function finishRemember(root, d, res, args) {
+  const rec = res.record;
+  // A hands-off rule ("leave billing alone") is only checkable once it names a place.
+  if (!rec.enforce && isEffective(rec) && rec.type !== 'lesson') {
+    const ho = handsOffTarget(root, `${rec.statement}. ${args.quote || ''}`);
+    if (ho?.paths) {
+      rec.enforce = cleanEnforce({ kind: 'protect_path', paths: ho.paths });
+      if (rec.enforce) { rec.enforcement.level = 'advisory'; if (!rec.scope.paths.length) rec.scope.paths = ho.paths; res.derived = ho.paths; }
+    } else if (ho?.ask) { rec.askFolder = { word: ho.word, candidates: ho.candidates }; res.askFolder = true; }
+  }
+  res.conflicts = markConflicts(d, rec).map((x) => x.m);
+  // Which scope paths exist now: only those can later be reported as "no longer exists".
+  if (['created', 'superseded'].includes(res.action)) rec.scope.existed = rec.scope.paths.filter((p) => scopePathExists(root, p));
+  // An end condition that is already met: the rule never applies, say so now (not at the next session).
+  if (rec.expires?.length && isEffective(rec)) {
+    const met = rec.expires.map((e) => checkExpiry(root, e)).find((x) => x.state === 'met');
+    if (met && transition(rec, 'expired', met.evidence)) { d.counters.expired++; res.alreadyMet = met.evidence; }
+  }
+  return res;
+}
+
+function rememberReport(root, r, args) {
   const doc = load(root);
   writeMemoryMd(root, doc);
   const m = r.record;
   const lines = [`id: ${m.id}`, `${r.action}: ${renderMemory(m)}`];
+  if (r.completed) lines.push(`This completes ${r.completed}, which ENGRAM had written down from the user's own words; it is stored as the user's explicit ${m.type}.`);
+  if (r.wordingKept) lines.push('The wording was kept as it was: the new wording is not what the user said. To change what a rule says, record the new rule with supersedes.');
+  if (r.derived) lines.push(`Hands-off rule: ENGRAM derived what it protects from the words (${r.derived.join(', ')}), so an edit there can be stopped. If the user meant another folder, correct it with remember {id:"${m.id}", enforce:{…}}.`);
+  if (r.askFolder) lines.push(askFolderText(m));
+  for (const c of r.conflicts || []) lines.push(conflictText(m, c));
   if (r.alreadyMet) lines.push(`This end condition is already met (${clip(r.alreadyMet, 140)}), so the rule was stored as expired and will not be applied. Tell the user; if they meant a different condition, call remember again with it.`);
   if (r.superseded.length) lines.push(`Replaced (no longer applies): ${r.superseded.join(', ')}`);
   const contra = isEffective(m) ? contradicted(doc, m, args.quote) : [];
-  if (contra.length) lines.push(`These still say what the new rule replaces (${contra.word}). If it replaces them, call remember again with supersedes:[ids] — for a CLAUDE.md/AGENTS.md line, ENGRAM will then propose editing that line:`, ...contra.map((x) => `- [${x.id}]${x.source.role === 'claude_md' ? ` ${x.source.by}` : ''} ${clip(x.statement, 120)}`));
+  if (contra.length) lines.push(`These still say what the new rule replaces (${contra.word}). If it replaces them, call remember again with supersedes:[ids] — for a CLAUDE.md/AGENTS.md line, ENGRAM then rewrites that line in place once the rule is confirmed as the user's words:`, ...contra.map((x) => `- [${x.id}]${x.source.role === 'claude_md' ? ` ${x.source.by}` : ''} ${clip(x.statement, 120)}`));
   if (r.related.length) lines.push('Related memories (if the new one replaces any, call remember again with supersedes:[id]):', ...r.related.map((x) => `- [${x.id}] ${x.statement}`));
   if (m.enforce) {
     const now = m.enforcement.requested === 'block';
     lines.push(`Enforcement: ${m.enforce.kind}${m.enforce.mode ? ` (${m.enforce.mode})` : ''} — ${now ? 'blocks immediately' : `reminds on the first break, blocks after ${doc.config.blockAfterViolations} violation(s)`} once confirmed as the user's words.`);
     if (!now && isEffective(m) && firstBreakIsDamage(m, args.quote)) lines.push('Warning: for this rule the first break may already do the damage (the action cannot be undone, or the user said "never"/"block"). Ask the user whether to block it from the start; if yes, call the policy tool with {id, block:true}.');
   }
-  else if (['constraint', 'temporary_constraint', 'convention', 'anti_pattern'].includes(m.type)) lines.push('Note: no enforce predicate, so ENGRAM can remind but never block. Add enforce if the rule is checkable (protect_path, forbid_command, forbid_content, require_before).');
+  else if (!r.askFolder && ['constraint', 'temporary_constraint', 'convention', 'anti_pattern'].includes(m.type)) lines.push('Note: no enforce predicate, so ENGRAM can remind but never block. Add enforce if the rule is checkable (protect_path, forbid_command, forbid_content, require_before).');
   const conflicts = claudeMdConflicts(doc, readClaudeMd(root));
-  if (conflicts.length) lines.push('CLAUDE.md now contradicts memory — propose this edit to the user:', ...conflictNotes(conflicts));
+  if (conflicts.length) lines.push('The project instructions now contradict memory. Once this rule is confirmed as the user\'s words ENGRAM rewrites the first such line itself; any line still listed after that is yours to edit in this turn:', ...conflictNotes(conflicts));
   return { ok: true, id: m.id, text: lines.join('\n') };
 }
 
@@ -983,6 +1644,140 @@ export function policyOp({ id, block = null, kind = null, paths = null, mode = n
     msg = `[${m.id}] rule: ${JSON.stringify(m.enforce)} · level now ${effectiveLevel(m, d.config)}${['explicit', 'written'].includes(m.source.authority) ? '' : ' (advisory only: not confirmed as the user\'s words)'}`;
   });
   return msg;
+}
+
+/** What is in force, most important first: blocking rules, the ones broken most, the most used, the newest. */
+export function rulesOp({ path: p = null } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  const doc = load(root);
+  const rel = p ? relToRoot(root, p) : null;
+  const here = (m) => !rel || !m.scope.paths.length || matchesAny(rel, m.scope.paths) || matchesAny(`${rel.replace(/\/$/, '')}/x`, m.scope.paths);
+  const live = doc.memories.filter((m) => isEffective(m) && here(m)).sort(byPriority(doc.config));
+  const own = live.filter((m) => m.source.role !== 'claude_md');
+  const written = live.filter((m) => m.source.role === 'claude_md');
+  const pending = doc.memories.filter(isProvisional);
+  if (!own.length && !written.length && !pending.length) return 'ENGRAM holds no rules for this project yet. Say one in passing, or add one with /engram:remember <text>.';
+  const lines = [`${own.length} rule${own.length === 1 ? '' : 's'} in force${rel ? ` for ${rel}` : ''}:`];
+  for (const m of own.slice(0, 40)) {
+    lines.push(`- ${sentence(m.statement)}`);
+    lines.push(`    Why: ${m.reason || 'not stated'}`);
+    lines.push(`    Said by: ${saidBy(m)}, ${decidedOnLabel(m.decidedOn) || m.createdAt.slice(0, 16).replace('T', ' ')}${m.source.quote ? ` — "${clip(m.source.quote, 100)}"` : ''}`);
+    lines.push(`    Applies to: ${m.scope.paths.length ? m.scope.paths.join(', ') : 'the whole project'}${m.expires.length ? ` · Ends: ${m.expires.map(describeExpiry).join(' or ')}` : ''}`);
+    const lvl = effectiveLevel(m, doc.config);
+    lines.push(`    ${m.enforce ? (m.enforce.kind === 'avoid_command' ? 'Held once before the failing form runs' : lvl === 'block' ? 'Blocks an action that breaks it' : canBlock(m) ? 'Reminds on the first break, then blocks' : 'Reminds only (not confirmed as the user\'s words)') : 'Reminds only (no checkable rule)'}${m.enforcement.violations ? ` · broken ${m.enforcement.violations}x` : ''}${m.idle >= (doc.config.idleSessions || 20) ? ` · has not come up in ${m.idle} sessions` : ''} · id: ${m.id}`);
+  }
+  if (own.length > 40) lines.push(`…and ${own.length - 40} more (engram recall lists them all).`);
+  if (pending.length) lines.push('', 'Written down, not yet in force:', ...pending.map((m) => `- [${m.id}] ${clip(m.statement, 140)} (${m.provisional.by === 'learner' ? 'a likely lesson: keep or dismiss it' : 'in force when the turn ends unless dismissed'})`));
+  const open = openConflicts(doc);
+  if (open.length) lines.push('', 'Contradictions nobody settled:', ...open.slice(0, 5).map(([a, b]) => `- [${a.id}] "${clip(a.statement, 70)}" vs [${b.id}] "${clip(b.statement, 70)}"`));
+  if (written.length) lines.push('', `Also tracked: ${written.length} line${written.length === 1 ? '' : 's'} of the project's own instruction files (${[...new Set(written.map((m) => String(m.source.by).replace(/:\d+$/, '')))].slice(0, 4).join(', ')}).`);
+  return lines.join('\n');
+}
+
+/** Keep a provisional record as a rule in force; or say that two contradicting rules both stand. */
+export function keepOp({ id, alongside = null } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  loadKnownValues(root);
+  const doc = load(root);
+  const m = doc.memories.find((x) => x.id === String(id || ''));
+  if (!m) return `No record with id ${id || '(none given)'}.`;
+  if (alongside) {
+    let ok = false;
+    transact(root, (d) => {
+      const a = d.memories.find((x) => x.id === m.id), b = d.memories.find((x) => x.id === String(alongside));
+      if (!a || !b) return;
+      a.standsWith = [...new Set([...(a.standsWith || []), b.id])]; b.standsWith = [...new Set([...(b.standsWith || []), a.id])];
+      for (const x of [a, b]) x.history.push({ rev: x.rev, at: nowIso(), change: 'stands_with', note: x === a ? b.id : a.id });
+      ok = true;
+    });
+    return ok ? `Settled: [${m.id}] and [${alongside}] both stand. The contradiction is not brought up again.` : `No record with id ${alongside}.`;
+  }
+  if (!isProvisional(m)) return isEffective(m) ? `[${m.id}] is already a rule in force.` : `[${m.id}] is ${m.lifecycle.state}; it cannot be kept. Record it again if it applies.`;
+  const r = keepRecords(root, (x) => x.id === m.id, 'kept');
+  const k = r.kept[0];
+  if (!k) return `[${m.id}] could not be kept.`;
+  const lines = [k.action === 'merged' ? `[${m.id}] says the same as [${k.m.id}], which is already in force; they are one rule now.` : `Kept: [${k.m.id}] "${clip(k.m.statement, 140)}" is now in force.`];
+  if (k.superseded.length) lines.push(`It replaced: ${k.superseded.join(', ')}.`);
+  if (r.edits.length) lines.push('The project instructions were updated to match:', ...r.edits.map((e) => `- ${e.file}:${e.line} now reads: "${clip(e.text, 140)}"`));
+  for (const [a, b] of openConflicts(r.doc).filter(([a, b]) => a.id === k.m.id || b.id === k.m.id)) lines.push(conflictText(a, b));
+  return lines.join('\n');
+}
+
+/** Drop a provisional record: it was about the task at hand, not a rule. */
+export function dismissOp({ id } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  const m = load(root).memories.find((x) => x.id === String(id || ''));
+  if (!m) return `No record with id ${id || '(none given)'}.`;
+  if (!isProvisional(m)) return `[${m.id}] is ${isEffective(m) ? 'a rule in force' : m.lifecycle.state}, not something waiting to be kept. To stop applying it use retire; to delete it use forget (only when the user asks).`;
+  transactPurge(root, (d) => { libForget(d, m.id); });
+  writeMemoryMd(root, load(root));
+  return `Dismissed [${m.id}]: it was not kept and nothing of it remains.`;
+}
+
+/** Hold a diff (default: what is staged) against the rules in force. {text, code}. */
+export function checkOp({ diff = null } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  let text = diff;
+  if (text == null) {
+    text = stagedDiff(root);
+    if (text == null) return { text: 'engram: this is not a git repository; pass a diff with --diff <file> or --diff -.', code: 2 };
+  }
+  return checkDiff(load(root), root, text);
+}
+
+export function installHookOp({ cli } = {}, { cwd } = {}) {
+  return installGitHook(projectRoot(cwd), cli);
+}
+
+/** Team memory through git: one committed file per rule under .engram/shared/. Off unless turned on. */
+export function shareOp({ mode = 'status' } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  loadKnownValues(root);
+  if (mode === 'on') {
+    setSharing(root, true);
+    const n = exportShared(root, load(root));
+    return `Sharing is on. ${n} rule file${n === 1 ? '' : 's'} written to .engram/shared/ (one per rule; only the user's own confirmed rules and learned lessons). Commit that folder and .engram/.gitignore: teammates with ENGRAM get the rules at their next session, announced once with the author's name. Everything else in .engram/ stays local.`;
+  }
+  if (mode === 'off') { setSharing(root, false); return 'Sharing is off. .engram/ is local again and .engram/shared/ was removed from the working tree (commit that removal to stop sharing with the team).'; }
+  const on = sharingOn(root);
+  const doc = load(root);
+  return on ? `Sharing is on: ${doc.memories.filter((m) => m.source.role === 'team' && isEffective(m)).length} rule(s) in force came from teammates through git. Turn it off with /engram:share off.`
+    : 'Sharing is off: memory stays on this machine. /engram:share on writes one file per rule to .engram/shared/ for you to commit.';
+}
+
+/** Optional generated views: a section of CLAUDE.md and one rules file per folder. Off unless turned on. */
+export function publishOp({ mode = 'status' } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  loadKnownValues(root);
+  if (mode === 'on' || mode === 'off') {
+    const doc = transact(root, (d) => { d.config.publish = mode === 'on'; return d; });
+    const changed = publish(root, doc);
+    return mode === 'on'
+      ? `Publishing is on.${changed.length ? ` Written: ${changed.join(', ')}.` : ' Nothing to write yet.'} CLAUDE.md gets a section between ${GENERATED_START} and ${GENERATED_END} (at most 12 project-wide rules); each folder with rules of its own gets .claude/rules/engram-<folder>.md. Only those spans are ever rewritten.`
+      : `Publishing is off.${changed.length ? ` Removed: ${changed.join(', ')}.` : ''} The rules themselves are unchanged.`;
+  }
+  return load(root).config.publish === true ? 'Publishing is on: CLAUDE.md carries a generated section and .claude/rules/ one file per folder. Turn it off with /engram:publish off.' : 'Publishing is off: ENGRAM tells Claude the rules through hooks only. /engram:publish on also writes them into CLAUDE.md (a marked section) and .claude/rules/.';
+}
+
+/** Settings a person may change from a shell. Not offered to Claude as a tool: they loosen or tighten its own guard rails. */
+const SETTINGS = {
+  holdFirstWrite: ['bool', 'hold the first change in a folder with rules of its own, and a command known to fail, once before it runs'],
+  editInstructionFiles: ['bool', 'rewrite a line of CLAUDE.md / AGENTS.md / .claude/rules in place when a newer rule replaces it or git shows the file it names was renamed'],
+  blockAfterViolations: ['int', 'how many times a rule may be broken before the next break is blocked'],
+  idleSessions: ['int', 'point out a rule that has not come up in this many sessions'],
+};
+export function configOp({ key = null, value = null } = {}, { cwd } = {}) {
+  const root = projectRoot(cwd);
+  const show = (c) => Object.entries(SETTINGS).map(([k, [, what]]) => `${k} = ${c[k]}\n    ${what}`).join('\n');
+  if (!key) return `${show(load(root).config)}\nChange one with: engram config <name> <value>   (sharing and publishing: engram share on|off, engram publish on|off)`;
+  const def = SETTINGS[key];
+  if (!def) return `engram: no setting named ${key}. Settings: ${Object.keys(SETTINGS).join(', ')}.`;
+  if (value == null) return `${key} = ${load(root).config[key]}`;
+  let v;
+  if (def[0] === 'bool') { if (!/^(on|off|true|false)$/i.test(String(value))) return `engram: ${key} takes on or off.`; v = /^(on|true)$/i.test(String(value)); }
+  else { v = Number(value); if (!Number.isInteger(v) || v < 1 || v > 1000) return `engram: ${key} takes a whole number from 1 to 1000.`; }
+  transact(root, (d) => { d.config[key] = v; });
+  return `${key} = ${v}`;
 }
 
 export { projectRoot, load, predicateMatch };

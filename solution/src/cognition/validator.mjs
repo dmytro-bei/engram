@@ -3,7 +3,7 @@
 // the result is 'unknown' and the memory is NOT expired — it is flagged instead.
 import fs from 'node:fs';
 import path from 'node:path';
-import { branchMerged, renamedTo, isRepo, everTracked } from '../core/git.mjs';
+import { branchMerged, renamedTo, movedUncommitted, isRepo, everTracked, tagExists } from '../core/git.mjs';
 import { isSecretPath } from '../security/firewall.mjs';
 import { transition, isEffective } from '../core/schema.mjs';
 import { readJson, globToRegExp } from '../core/util.mjs';
@@ -51,6 +51,12 @@ export function checkExpiry(root, e, ctx = {}) {
       if (!isRepo(root)) return { state: 'unknown', evidence: 'not a git repository' };
       return branchMerged(root, e.branch, e.into);
     }
+    case 'tag_exists': {
+      const has = isRepo(root) ? tagExists(root, e.tag) : null;
+      if (has == null) return { state: 'unknown', evidence: 'tags cannot be read here' };
+      return has ? { state: 'met', evidence: `tag ${e.tag} exists` } : { state: 'not_met', evidence: `until tag ${e.tag} exists` };
+    }
+    case 'manual': return { state: 'not_met', evidence: `until ${e.text} (not checkable by code: retire it when that happens)` };
     case 'file_exists': return exists(root, e.path) ? { state: 'met', evidence: `${e.path} now exists` } : { state: 'not_met', evidence: `until ${e.path} exists` };
     case 'file_absent': return !exists(root, e.path) ? { state: 'met', evidence: `${e.path} was removed` } : { state: 'not_met', evidence: `until ${e.path} is removed` };
     case 'dependency_added': case 'dependency_removed': {
@@ -73,7 +79,7 @@ export function checkEvidence(root, ev, ctx = {}) {
   }
   if (isSecretPath(ev.path)) return { ok: null, evidence: 'secret-bearing file: not inspected' };
   if (!exists(root, ev.path)) {
-    const to = /[*?{]/.test(ev.path) ? null : renamedTo(root, ev.path);
+    const to = /[*?{]/.test(ev.path) ? null : whereNow(root, ev.path);
     return { ok: false, evidence: `${ev.path} no longer exists${to ? ` (renamed to ${to})` : ''}`, hint: to };
   }
   if (ev.kind === 'file_contains') {
@@ -85,6 +91,11 @@ export function checkEvidence(root, ev, ctx = {}) {
     } catch { return { ok: null, evidence: 'unreadable' }; }
   }
   return { ok: true };
+}
+
+/** Where a missing path went: a committed rename, else a move that is not committed yet. */
+export function whereNow(root, rel) {
+  return renamedTo(root, rel) || movedUncommitted(root, rel);
 }
 
 /** Scope paths that point at nothing any more are a staleness signal ("the code moved"). */
@@ -125,7 +136,7 @@ export function reconcile(doc, root) {
     for (const ev of m.evidence || []) { const r = checkEvidence(root, ev, ctx); if (r.ok === false) { problems.push(r.evidence); hint = hint || r.hint; } }
     const dead = deadScopePaths(root, m);
     if (dead.length && dead.length === m.scope.paths.length) {
-      for (const p of dead) { const base = p.replace(/\/\*\*$/, '').replace(/\/$/, ''); const to = /[*?{]/.test(base) ? null : renamedTo(root, base); problems.push(`${p} no longer exists${to ? ` (renamed to ${to})` : ''}`); hint = hint || to; }
+      for (const p of dead) { const base = p.replace(/\/\*\*$/, '').replace(/\/$/, ''); const to = /[*?{]/.test(base) ? null : whereNow(root, base); problems.push(`${p} no longer exists${to ? ` (renamed to ${to})` : ''}`); hint = hint || to; }
     }
     if (problems.length) {
       // A fact is invalidated by evidence; a normative rule is only flagged — code moving

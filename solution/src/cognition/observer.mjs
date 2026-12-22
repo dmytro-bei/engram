@@ -70,19 +70,89 @@ export function recentUserTexts(transcriptPath, maxMessages = 12) {
   return texts;
 }
 
+/** Tail of Claude Code's transcript as parsed entries, newest first (read-only). */
+function tailEntries(transcriptPath, bytes = 1_500_000) {
+  if (!transcriptPath) return [];
+  let raw;
+  try {
+    const st = fs.statSync(transcriptPath);
+    const fd = fs.openSync(transcriptPath, 'r');
+    const len = Math.min(st.size, bytes);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    fs.closeSync(fd);
+    raw = buf.toString('utf8');
+  } catch { return []; }
+  const out = [];
+  for (const line of raw.split('\n').reverse()) {
+    if (out.length >= 400) break;
+    if (!line.includes('"user"') && !line.includes('"assistant"')) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e && !e.isSidechain && !e.isMeta) out.push(e);
+  }
+  return out;
+}
+
+const typedText = (e) => {
+  const c = e.message?.content;
+  if (typeof c === 'string') return c.startsWith('<') ? '' : c;
+  return Array.isArray(c) ? c.filter((b) => b?.type === 'text' && typeof b.text === 'string' && !b.text.startsWith('<')).map((b) => b.text).join('\n') : '';
+};
+
+/**
+ * What Claude last said to the user. With beforeLastUser, what it said right before the user's
+ * latest message (during a turn, Claude's own words of that turn do not count).
+ */
+export function lastAssistantText(transcriptPath, { beforeLastUser = false } = {}) {
+  let passedUser = !beforeLastUser;
+  for (const e of tailEntries(transcriptPath)) {
+    if (e.type === 'user') { if (typedText(e)) passedUser = true; continue; }
+    if (e.type !== 'assistant' || !passedUser) continue;
+    const t = typedText(e);
+    if (t.trim()) return t.slice(-6000);
+  }
+  return '';
+}
+
+// "yes", "ok do that", "sounds good, go ahead": the user accepts what was put to them.
+const AGREE = /^(?:(?:yes|yep|yeah|yup|ok(?:ay)?|sure|agreed?|approved?|correct|right|exactly|perfect|great|fine|lgtm|absolutely|definitely|please do|do (?:it|that|so)|go (?:ahead|for it)|sounds? good|let'?s do (?:it|that|so)|let'?s go with (?:that|it)|that works|works for me|ship it|make it so|good idea)\b[\s,.!-]*)+/i;
+export function isAgreement(text) {
+  const p = String(text || '').trim();
+  if (!p || p.split(/\s+/).length > 14 || /\?\s*$/.test(p)) return false;
+  return AGREE.test(p) && !/\b(but|except|however|instead|not|don'?t|only)\b/i.test(p);
+}
+
+const PROPOSES = /\?\s*$|\b(should (?:i|we)|shall (?:i|we)|do you want|would you like|want me to|how about|what if we|i(?:'d| would)? (?:suggest|propose|recommend)|i suggest|we (?:could|should)|my recommendation)\b/i;
+const LASTS = /\b(always|never|from now on|going forward|by default|convention|standardi[sz]e|as a rule|for (?:all|every)|every(?:where| time)?|project-wide|across the (?:project|repo|codebase)|in (?:this|the) (?:project|repo|codebase)|instead of|rather than|switch(?:ing)? to|stick (?:to|with)|keep using|adopt|policy|a rule|whenever|in (?:the )?future)\b/i;
+/** The lasting rule Claude last proposed (the sentence it was put in), or null. */
+export function proposalIn(assistantText) {
+  const ss = String(assistantText || '').replace(/```[\s\S]*?```/g, ' ').split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter((s) => s.length >= 12 && s.length <= 400);
+  const hits = ss.slice(-12).filter((s) => PROPOSES.test(s) && LASTS.test(s));
+  return hits.length ? hits[hits.length - 1] : null;
+}
+
 /**
  * Is `quote` (or failing that, the statement) supported by the user's own words?
  * Requires the quote to appear nearly verbatim in a user message, OR most of the
  * statement's content words to appear in one user message.
  */
-export function verifyFromUser(texts, quote, statement) {
+export function verifyFromUser(texts, quote, statement, assistantText = '') {
   const norm = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
   const q = norm(quote);
+  const st = new Set(tokenize(statement));
+  const share = (text) => { if (st.size < 2) return 0; const tt = new Set(tokenize(text)); let hit = 0; for (const w of st) if (tt.has(w)) hit++; return hit / st.size; };
   for (const t of texts) {
     const nt = norm(t);
-    if (q && (nt === q || (q.length >= 8 && nt.includes(q)))) return { verified: true, quote };
+    if (!q || !(nt === q || (q.length >= 8 && nt.includes(q)))) continue;
+    // "Yes, do that" proves agreement, not what was agreed to: the rule itself must be what
+    // Claude put to the user right before (or something the user said).
+    if (isAgreement(quote)) {
+      if (assistantText && share(assistantText) >= 0.5) return { verified: true, quote, accepted: true };
+      if (texts.some((x) => share(x) >= 0.6)) return { verified: true, quote };
+      return { verified: false };
+    }
+    return { verified: true, quote };
   }
-  const st = new Set(tokenize(statement));
   if (st.size >= 2) {
     for (const t of texts) {
       const tt = new Set(tokenize(t));
@@ -99,23 +169,37 @@ export function verifyFromUser(texts, quote, statement) {
 const RULE_KEYWORDS = /\b(never|don'?t|do not|must not|always|only|avoid|leave .* alone|no )\b/i;
 const RULE_VERBS = /^(use|prefer|run|keep|put|write|call|place|name|import|commit|format|install|add|set|start|stop|test|lint|build|deploy|create|update|upgrade|pin|store|log|document|ask|review|check|push|merge|release|generate|regenerate|configure|follow|target|require)\b/i;
 const isRule = (t) => RULE_KEYWORDS.test(t) || RULE_VERBS.test(t);
-const plain = (t) => t.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/\s+/g, ' ').trim();
+export const plain = (t) => t.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/\s+/g, ' ').trim();
 
-export function claudeMdRules(text) {
-  const blocks = []; // { line, text, bullet }
-  let cur = null, inMarker = false, fence = false;
+export const GENERATED_START = '<!-- engram:start -->';
+export const GENERATED_END = '<!-- engram:end -->';
+
+/** Logical blocks of an instruction file: a list item or paragraph with its continuation lines.
+ *  Each is { line, end, text, bullet } with 1-based first and last line. Code fences, tables,
+ *  headings, "DO NOT EDIT" sections and ENGRAM's own generated section hold no blocks. */
+export function blocksOf(text) {
+  const blocks = [];
+  let cur = null, inMarker = false, generated = false, fence = false;
   const flush = () => { if (cur) blocks.push(cur); cur = null; };
   text.split(/\r?\n/).forEach((line, i) => {
+    if (line.includes(GENERATED_START)) { flush(); generated = true; return; }
+    if (line.includes(GENERATED_END)) { flush(); generated = false; return; }
+    if (generated) return;
     if (/<!--\s*DO NOT EDIT\s*-->/.test(line)) { flush(); inMarker = !inMarker; return; }
     if (/^\s*(```|~~~)/.test(line)) { flush(); fence = !fence; return; }
     if (fence || inMarker) return;
     if (!line.trim() || /^\s*(#|\||<|>|---)/.test(line)) { flush(); return; }
     const bullet = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
-    if (bullet) { flush(); cur = { line: i + 1, text: bullet[1], bullet: true }; return; }
-    if (cur) { cur.text += ` ${line.trim()}`; return; } // continuation (indented or lazy)
-    cur = { line: i + 1, text: line.trim(), bullet: false };
+    if (bullet) { flush(); cur = { line: i + 1, end: i + 1, text: bullet[1], bullet: true }; return; }
+    if (cur) { cur.text += ` ${line.trim()}`; cur.end = i + 1; return; } // continuation (indented or lazy)
+    cur = { line: i + 1, end: i + 1, text: line.trim(), bullet: false };
   });
   flush();
+  return blocks;
+}
+
+export function claudeMdRules(text) {
+  const blocks = blocksOf(text);
   const out = [];
   for (const b of blocks) {
     const t = plain(b.text);

@@ -2,7 +2,37 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
-## Deterministic automated tests: 56 / 56 pass (incl. regression checks from the sandbox run and the field test)
+## 1.1.0 (2026-12-22): 81 / 81 pass
+
+`npm test` on Node v22, Windows 11. 60 tests carried over from 1.0 (11 of them rewritten where the behaviour changed on purpose, listed below) plus 21 new ones in `tests/capture.test.mjs` and `tests/team.test.mjs`. **The 1.1 behaviour has not been run through a full live Claude Code session**; these are hook-level tests through `src/hooks/run.mjs`. One headless `claude -p` run on 2026-12-22 confirmed only that the current Claude Code loads the plugin and that the prompt hook stores a rule from the message; it stopped at sign-in before the model answered, so holds, in-place edits and the `Stop` step were not seen live.
+
+| Test | What it proves |
+|---|---|
+| capture: written down from the user's sentence | "leave web/billing alone until feature/redesign is merged, because…" becomes a provisional record with reason, `web/billing/**` scope, a `protect_path` predicate and a `branch_merged` end; it stops nothing while provisional, is in force after `Stop`, and expires after a **squash** merge |
+| capture: what is not a rule | Questions, one-off instructions, chore lists and descriptions create nothing; a sentence with a password in it is not written down and leaves no byte |
+| capture: complete / own words / dismiss / unanswered | `remember {id}` completes the same record (still the user's explicit words); a `remember` without id for the same sentence does not duplicate; `dismiss` leaves nothing; an unanswered record is in force at the next prompt; restating a rule in force adds nothing |
+| capture: end conditions | A date, a tag (`tag_exists`, expired right after `git tag`), and an end no code can check (`manual`, never expired by code) |
+| hands-off rules | One folder with that name → `protect_path` derived; two → Claude is told to ask once, and the answer completes the same record; said in passing → one `Stop` question, never a second; "never change X without Y" is not hands-off |
+| accepted proposal | "yes, do that" after Claude proposed a lasting rule: pointed out at the prompt, one `Stop` reminder if unrecorded, verified as explicit when the statement is what Claude proposed, refused when it is not; a yes to an ordinary question costs nothing |
+| correction | "I told you not to…" is counted as the matching rule broken again, in code; the next matching edit is denied; no second record |
+| typed commands | `/engram:remember`, `rules`, `why`, `end` carried out by the hook; the CLAUDE.md line that told the reader to use npm is replaced in place; a token in the command is refused |
+| contradiction | Named at save time, listed at session start, gone after `keep --alongside` |
+| written lines: rename | A line naming `scripts/deploy.sh` gets `file_exists` evidence; an uncommitted `git mv` → NEEDS VERIFICATION with the new path and the file untouched; after the commit the line is corrected in place (only that line), the person is told through `systemMessage`, and it is not raised again |
+| new files | First `Write` under `api/**` (a `.claude/rules` file with `paths:`) is denied once with exactly those rules and passes when repeated; once per session; existing files are not held; nested `CLAUDE.md` works the same; holds are not violations; `engram config holdFirstWrite off` |
+| first session | `systemMessage` once, with what was read and that nothing was changed |
+| idle rules | Pointed out at the 20th session without use, once; never retired; resume/compact do not count |
+| lessons: another form | `npm test` failed, `pnpm test` worked → `avoid_command`; next session holds `npm test` once, never `pnpm test`; the lesson retires itself when `npm test` later succeeds |
+| lessons: inserted words, output-only failure | "no tests ran" with exit 0 counts as a failure; `PYTHONPATH=src pytest tests/` is the lesson; the form with those words is not held; raw output not stored |
+| lessons: likely | `npm test` failed / `make test` passed → provisional, holds nothing, one `Stop` question, shown once more, then dropped; `keep` puts it in force |
+| check | Staged diff vs. a `forbid_content` and a `protect_path` rule: both listed with why, who (git name) and the breaking line; exit 1; same from `--diff -`; the git hook stops the commit; an existing foreign hook is left alone (exit 1); an unconfirmed inference is listed but exits 0 |
+| team sharing | Off: nothing visible to git. On: one file per shareable rule, guesses excluded, only `shared/` tracked; a clone gets both rules at its first session, announced once with the author, enforced reminder → block; retiring ends it for the teammate at the next pull; a shared file with a token is refused; off removes the folder |
+| changed back | Only hashes stored; lines removed before a commit, or rewritten in the user's own commit, are raised once with which; one reworded line of several is not |
+| publish | Off by default (file untouched); on: the user's lines byte-for-byte, the marked section, a `paths:` rules file per folder; not re-indexed as rules; an ended rule leaves the section; off restores the file exactly |
+| firewall | Discord and Teams webhook URLs, a secret given in words, `--password=`, `-u user:pass` refused; five benign look-alikes pass; a record with a webhook URL is refused whole |
+
+Rewritten 1.0 tests (behaviour changed on purpose): S1 and the session-id regression (the prompt hook now writes the record itself instead of asking Claude to); S1b and Live re-test 2 (the `Stop` reminder is kept for what code cannot write down); S3, S4, Extensions, Failure learning (rules and lessons before a change arrive as a hold, not as late context); S5, Live re-test 2 and 3 (the replaced CLAUDE.md line is rewritten in place instead of flagged).
+
+## 1.0: deterministic automated tests, 56 / 56 pass (incl. regression checks from the sandbox run and the field test)
 
 | Test | What it proves |
 |---|---|
@@ -161,7 +191,7 @@ A QA pass on ecdc780 plus the working tree (Windows and Linux in Docker; `./chec
 | Exceptions and corrections were detected by English and Cyrillic phrase lists | The lists are gone. Claude, which understands any language, calls the new `exception` tool (or `remember` for corrections). The hook verifies only language-independent facts: the quote is in the user's latest message, and the path or command is exactly what the rule protects. The `[engram:once id path]` directive stays as a model-free path. Tests in German, Japanese, French and Italian (exceptions) and German and Japanese (corrections) |
 | README line endings | The working copy is LF only. `core.autocrlf=true` converts on checkout; nothing mixed |
 
-The Linux run of this round is in the work log for this change.
+The Linux run of this round is summarised in the next section.
 
 ## Linux live QA rough edges (2026-12-06)
 

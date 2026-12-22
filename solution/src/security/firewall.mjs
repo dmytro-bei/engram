@@ -54,6 +54,13 @@ const PATTERNS = [
   ['google-api-key', /\bAIza[0-9A-Za-z_-]{30,}/],
   ['slack-token', /\bxox[abposr]-[A-Za-z0-9-]{10,}/],
   ['slack-webhook', /hooks\.slack\.com\/services\/[A-Za-z0-9/]+/],
+  ['discord-webhook', /discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+/],
+  ['teams-webhook', /\.webhook\.office\.com\/webhookb2\/|outlook\.office(?:365)?\.com\/webhook\//],
+  // A secret said in a sentence: "the admin password is hunter2!", "API key was 9f3k-22xa".
+  ['secret-in-words', /\b(?:pass(?:word|phrase|code)|pwd|api[ -]?key|secret|token|pin|credentials?)\s+(?:is|was|=)\s+["'`]?([^\s"'`,;]{6,})/gi, (m) => secretLike(m[1].replace(/[.!?]+$/, ''), { minLen: 6 })],
+  // A credential passed on a command line: `curl -u admin:s3cret`, `--password hunter2!`.
+  ['credential-flag', /(?:^|\s)--(?:password|passwd|token|secret|api-key|auth-token)(?:=|\s+)["']?([^\s"']{6,})/gi, (m) => secretLike(m[1])],
+  ['basic-auth-flag', /(?:^|\s)(?:-u|--user)\s+["']?[^\s:"']{1,40}:([^\s"']{4,})/g, (m) => !isPlaceholder(m[1]) && secretLike(m[1], { minLen: 4 })],
   ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}/],
   ['bearer', /\b[Bb]earer\s+([A-Za-z0-9._~+/=-]{12,})/g, (m) => !isPlaceholder(m[1])],
   ['basic-auth-header', /\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}/],

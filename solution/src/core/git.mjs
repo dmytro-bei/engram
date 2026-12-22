@@ -1,6 +1,8 @@
 // Read-only git queries. Every call is local (no fetch, no network), bounded by a
 // timeout, and returns null on any error so callers can treat "unknown" honestly.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export function git(root, args, timeout = 3000) {
   try {
@@ -8,6 +10,19 @@ export function git(root, args, timeout = 3000) {
   } catch {
     return null;
   }
+}
+
+/** Exit status of a git query (for commands that answer by status, such as `diff --quiet`). */
+export function gitOk(root, args, timeout = 4000) {
+  try { execFileSync('git', args, { cwd: root, stdio: 'ignore', timeout }); return true; } catch { return false; }
+}
+
+/** The name git would put on a commit here (who is at the keyboard), or null. */
+export const userName = (root) => git(root, ['config', 'user.name']) || null;
+
+export function tagExists(root, tag) {
+  const out = git(root, ['tag', '-l', tag]);
+  return out == null ? null : out.split('\n').some((t) => t.trim() === tag);
 }
 
 export const isRepo = (root) => git(root, ['rev-parse', '--is-inside-work-tree']) === 'true';
@@ -69,6 +84,25 @@ export function branchMerged(root, branch, into) {
     });
     if (hit) return { state: 'met', evidence: `merge commit on ${target} names ${branch}` };
   }
+  // A squash merge leaves no ancestry and no merge commit. Three local signs of one:
+  if (src) {
+    // 1. every file the branch changed has the same content on the target;
+    const base = git(root, ['merge-base', src, tgt]);
+    const files = base ? (git(root, ['diff', '--name-only', base, src]) || '').split('\n').filter(Boolean) : [];
+    if (files.length >= 1 && files.length <= 400 && gitOk(root, ['diff', '--quiet', src, tgt, '--', ...files])) {
+      return { state: 'met', evidence: `${branch} was squash-merged into ${target} (its changes are all there)` };
+    }
+    // 2. every commit of the branch has an equivalent patch on the target (cherry-picked or rebased).
+    const cherry = git(root, ['cherry', tgt, src]);
+    if (cherry && cherry.split('\n').every((l) => l.startsWith('-'))) return { state: 'met', evidence: `every commit of ${branch} is already on ${target}` };
+  } else {
+    // 3. the branch is gone, and a plain commit on the target names it as squashed or merged ("Redesign checkout (#12)").
+    const subjects = git(root, ['log', tgt, '--no-merges', '--format=%s', '-n', '300']);
+    const words = branch.toLowerCase().split(/[-_/.\s]+/).filter(Boolean);
+    const named = (s) => { const l = s.toLowerCase().replace(/[-_/.]+/g, ' '); return words.length > 0 && l.includes(words.join(' ')); };
+    const hit = (subjects || '').split('\n').find((s) => named(s) && (/\b(squash(ed)?|merged?)\b/i.test(s) || /\(#\d+\)\s*$/.test(s)));
+    if (hit) return { state: 'met', evidence: `a commit on ${target} names ${branch} as merged` };
+  }
   if (src) return { state: 'not_met', evidence: `${branch} is not merged into ${target}` };
   return { state: 'unknown', evidence: `branch ${branch} not found locally; cannot verify the merge` };
 }
@@ -96,4 +130,39 @@ export function renamedTo(root, relPath) {
     }
   }
   return null;
+}
+
+/**
+ * Where did a path go when the move is not committed yet? A staged rename, else a new file with
+ * the same bytes as the committed one, else the only new file with the same name. Null when unsure.
+ */
+export function movedUncommitted(root, relPath) {
+  const out = git(root, ['status', '--porcelain', '-z', '--untracked-files=all'], 4000);
+  if (!out) return null;
+  const parts = out.split('\0');
+  const fresh = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    const code = e.slice(0, 2), p = e.slice(3);
+    if (code[0] === 'R' || code[1] === 'R') { const from = parts[++i]; if (from === relPath) return p; continue; }
+    if (code === '??' || code[0] === 'A') fresh.push(p);
+  }
+  const base = relPath.split('/').pop();
+  const sameName = fresh.filter((p) => p.split('/').pop() === base);
+  if (!sameName.length) return null;
+  const old = git(root, ['show', `HEAD:${relPath}`], 4000);
+  if (old != null) {
+    for (const p of sameName) { try { if (fs.readFileSync(path.join(root, p), 'utf8').trim() === old) return p; } catch { /* unreadable */ } }
+  }
+  return sameName.length === 1 ? sameName[0] : null;
+}
+
+/** The last commit after `since` that touched a file: {sha, author, subject} or null. */
+export function lastChange(root, relPath, since) {
+  const range = since ? [`${since}..HEAD`] : ['-n', '1'];
+  const out = git(root, ['log', '-n', '1', '--format=%h%x09%an%x09%s', ...range, '--', relPath], 4000);
+  if (!out) return null;
+  const [sha, author, ...rest] = out.split('\t');
+  return sha ? { sha, author: author || null, subject: rest.join('\t') } : null;
 }

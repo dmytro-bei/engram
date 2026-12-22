@@ -248,6 +248,12 @@ export function isReadOnly(cmd) {
   return segs.every((s) => READ_ONLY.has(s[0]) || (s[0] === 'git' && READ_ONLY_GIT.has(s[1])));
 }
 
+/** The words of the main command as typed (env assignments and runner prefixes kept), or []. */
+export function mainWords(cmd) {
+  const segs = parse(cmd).segments.filter((raw) => { const s = strip(raw); return s.length && !['cd', 'export', 'source', '.', 'set', 'echo', 'pushd', 'popd'].includes(s[0]); });
+  return segs.find((raw) => !READ_ONLY.has(strip(raw)[0])) || segs[0] || [];
+}
+
 /** A short, stable signature of the main command: e.g. "npm run test:int", "pytest tests/integration". */
 export function signature(cmd) {
   const segs = commands(cmd).filter((s) => !['cd', 'export', 'source', '.', 'set', 'echo'].includes(s[0]));

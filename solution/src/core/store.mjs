@@ -37,9 +37,9 @@ export function emptyDoc(root) {
   return {
     schema: SCHEMA_VERSION,
     project: { name: path.basename(root), rootCommit: rootCommit(root), createdAt: nowIso() },
-    config: { blockAfterViolations: 1, contextBudgetChars: 4000, retireUnusedInferredDays: 30 },
+    config: { blockAfterViolations: 1, contextBudgetChars: 4000, retireUnusedInferredDays: 30, holdFirstWrite: true, editInstructionFiles: true, publish: false, idleSessions: 20 },
     memories: [],
-    counters: { secretRejections: 0, blockedActions: 0, warnings: 0, lessonsLearned: 0, expired: 0, superseded: 0, merged: 0, retired: 0, staled: 0 },
+    counters: { secretRejections: 0, blockedActions: 0, warnings: 0, lessonsLearned: 0, expired: 0, superseded: 0, merged: 0, retired: 0, staled: 0, captured: 0, holds: 0, lineEdits: 0 },
     seenEvents: [],
   };
 }

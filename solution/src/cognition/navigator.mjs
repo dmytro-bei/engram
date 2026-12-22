@@ -81,6 +81,8 @@ export function describeExpiry(e) {
   switch (e.kind) {
     case 'date': return `until ${e.at.slice(0, 10)}`;
     case 'branch_merged': return `until ${e.branch} is merged${e.into ? ` into ${e.into}` : ''}`;
+    case 'tag_exists': return `until tag ${e.tag} exists`;
+    case 'manual': return `until ${e.text}`;
     case 'file_exists': return `until ${e.path} exists`;
     case 'file_absent': return `until ${e.path} is removed`;
     case 'dependency_added': return `until ${e.name} is added`;

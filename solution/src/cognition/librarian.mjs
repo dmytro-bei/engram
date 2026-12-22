@@ -2,7 +2,7 @@
 // exact duplicate -> merge, near duplicate -> merge, same subject+family+scope -> supersede,
 // otherwise create. Every change is recorded in the memory's revision history.
 import { buildRecord, isEffective, transition, AUTHORITY_RANK } from '../core/schema.mjs';
-import { tokenize, jaccard, normalizeStatement, nowIso, clip } from '../core/util.mjs';
+import { tokenize, jaccard, normalizeStatement, nowIso, clip, escapeRe } from '../core/util.mjs';
 
 const FAMILY = {
   decision: 'norm', preference: 'norm', convention: 'norm', architecture: 'norm',
@@ -158,6 +158,7 @@ export function settleProvenance(doc, id, verified, quote) {
   if (m.source.role === 'user' || m.source.authority === 'claimed') {
     m.source.authority = 'inferred';
     m.source.role = 'claude';
+    m.source.quote = null;
     m.enforcement.requested = null;
     for (const oid of m.supersedes) {
       const o = doc.memories.find((x) => x.id === oid);
@@ -169,6 +170,92 @@ export function settleProvenance(doc, id, verified, quote) {
     }
   }
   return m;
+}
+
+/** One record replaces another. */
+export function supersede(doc, old, keeper) {
+  if (old.id === keeper.id || !transition(old, 'superseded', `replaced by ${keeper.id}: ${clip(keeper.statement, 120)}`)) return false;
+  old.supersededBy = keeper.id;
+  if (!keeper.supersedes.includes(old.id)) keeper.supersedes.push(old.id);
+  doc.counters.superseded++;
+  return true;
+}
+
+/**
+ * A provisional record (written down by the hook, not yet in force) becomes a rule: folded into
+ * a record that already says the same, or activated, replacing a near-duplicate that says the opposite.
+ */
+export function activate(doc, rec, note = 'kept') {
+  const live = doc.memories.filter((m) => isEffective(m) && m.id !== rec.id);
+  const norm = normalizeStatement(rec.statement);
+  for (const m of live) {
+    const exact = normalizeStatement(m.statement) === norm;
+    const near = !exact && similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope);
+    if (exact || (near && !opposes(m.statement, rec.statement) && FAMILY[m.type] === FAMILY[rec.type])) {
+      mergeInto(m, rec, 'restated', exact);
+      if (AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority] && m.source.role !== 'claude_md') m.source = rec.source;
+      doc.memories.splice(doc.memories.indexOf(rec), 1);
+      doc.counters.merged++;
+      return { action: 'merged', record: m, superseded: [] };
+    }
+  }
+  const superseded = [];
+  for (const m of live) {
+    if (!(similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope) && opposes(m.statement, rec.statement))) continue;
+    if (AUTHORITY_RANK[rec.source.authority] < AUTHORITY_RANK[m.source.authority]) continue;
+    if (supersede(doc, m, rec)) superseded.push(m.id);
+  }
+  delete rec.provisional;
+  transition(rec, 'active', note);
+  return { action: 'activated', record: rec, superseded };
+}
+
+/** Does a rule tell the reader to use `word` (in backticks, or after use/run/with/via), without rejecting it? */
+export function tellsToUse(statement, word) {
+  const w = escapeRe(word);
+  const s = String(statement || '');
+  if (new RegExp(`\\b(?:not|never|no longer|instead of|rather than|don'?t use|do not use|stop using|avoid)\\s+(?:(?:plain|bare|raw|the|using)\\s+)*\`?${w}(?![\\w-])`, 'i').test(s)) return false;
+  return new RegExp(`\`(?:[^\`]*\\s)?${w}(?![\\w-])[^\`]*\``, 'i').test(s)
+    || new RegExp(`\\b(?:use|using|run|running|with|via|through)\\s+(?:the\\s+)?${w}(?![\\w-])`, 'i').test(s);
+}
+
+/**
+ * Rules in force that the new one contradicts without replacing them. Two kinds, both checkable
+ * from the records alone: one bans a command the other tells the reader to run, or the two say
+ * nearly the same thing with exactly one of them negated.
+ */
+export function contradictions(doc, rec) {
+  const out = [];
+  if (!isEffective(rec) || rec.type === 'lesson') return out;
+  const bans = (x) => (x.enforce?.kind === 'forbid_command' ? x.enforce.commands : []);
+  const A = new Set(tokenize(rec.statement));
+  for (const m of doc.memories) {
+    if (m.id === rec.id || !isEffective(m) || m.type === 'lesson' || !scopesOverlap(m.scope, rec.scope)) continue;
+    if ((rec.standsWith || []).includes(m.id) || (m.standsWith || []).includes(rec.id)) continue;
+    const cmd = bans(rec).find((c) => tellsToUse(m.statement, c)) || bans(m).find((c) => tellsToUse(rec.statement, c));
+    if (cmd) { out.push({ m, why: `one forbids \`${cmd}\`, the other says to use it` }); continue; }
+    if (NEGATION.test(m.statement) === NEGATION.test(rec.statement)) continue;
+    const B = new Set(tokenize(m.statement));
+    const shared = [...A].filter((w) => B.has(w)).length;
+    if (shared >= 3 && shared / Math.min(A.size, B.size) >= 0.75) out.push({ m, why: 'they say the opposite about the same thing' });
+  }
+  return out.slice(0, 3);
+}
+
+/** The rule in force a complaint ("I told you not to touch billing again") is most likely about, or null. */
+export function ruleMeant(doc, text) {
+  const T = new Set(tokenize(text));
+  const raw = String(text || '').toLowerCase();
+  let best = null, second = 0;
+  for (const m of doc.memories) {
+    if (!isEffective(m) || m.type === 'lesson') continue;
+    const words = new Set(tokenize(`${m.statement} ${(m.aliases || []).join(' ')}`));
+    let score = [...words].filter((w) => T.has(w)).length;
+    for (const p of [...m.scope.paths, ...(m.enforce?.paths || [])]) { const base = p.replace(/\/?\*.*$/, '').toLowerCase(); if (base.length > 2 && raw.includes(base)) score += 2; }
+    for (const c of m.enforce?.commands || []) if (raw.includes(c.toLowerCase())) score += 2;
+    if (score > (best?.score || 0)) { second = best?.score || 0; best = { m, score }; } else if (score > second) second = score;
+  }
+  return best && best.score >= 2 && best.score > second ? best.m : null;
 }
 
 /** Hard delete: removes the record and every reference to it. */

@@ -11,11 +11,12 @@ const TOOLS = [
   {
     name: 'remember',
     description: 'Record durable project knowledge the user stated (decision, preference, convention, constraint, temporary rule, correction) or a verified lesson. '
-      + 'Call it when the user states something that should outlive this session, even in passing. Deduplicates, supersedes outdated memories, and refuses anything that looks like a secret.',
+      + 'Call it when the user states something that should outlive this session, even in passing. Deduplicates, supersedes outdated memories, and refuses anything that looks like a secret. '
+      + 'With id it completes a record that already exists (one ENGRAM wrote down itself from the user\'s message, or a rule in force): pass only the fields to add. Without id, type and statement are required.',
     inputSchema: {
       type: 'object',
-      required: ['type', 'statement'],
       properties: {
+        id: str('Id of an existing record to complete instead of creating a new one (e.g. the id ENGRAM gave when it wrote a rule down from the user\'s message). Pass only the fields to add or correct.'),
         type: { type: 'string', enum: TYPES },
         statement: str('One imperative line, e.g. "Use pnpm, not npm, for all package scripts".'),
         reason: str('Why — the user\'s reasoning if given.'),
@@ -33,13 +34,13 @@ const TOOLS = [
         },
         expires: {
           type: 'array',
-          description: 'When it stops applying. {kind:"branch_merged",branch,into?} | {kind:"date",at} | {kind:"file_exists"|"file_absent",path} | {kind:"dependency_added"|"dependency_removed",name}',
-          items: { type: 'object', properties: { kind: { type: 'string', enum: EXPIRY_KINDS }, branch: { type: 'string' }, into: { type: 'string' }, at: { type: 'string' }, path: { type: 'string' }, name: { type: 'string' } }, required: ['kind'] },
+          description: 'When it stops applying. {kind:"branch_merged",branch,into?} (a squash merge counts) | {kind:"date",at} | {kind:"tag_exists",tag} ("until v2.0 is tagged") | {kind:"file_exists"|"file_absent",path} | {kind:"dependency_added"|"dependency_removed",name} | {kind:"manual",text} for an end no code can check ("until the client signs off"): kept in the user\'s words and shown, never expired automatically.',
+          items: { type: 'object', properties: { kind: { type: 'string', enum: EXPIRY_KINDS }, branch: { type: 'string' }, into: { type: 'string' }, at: { type: 'string' }, path: { type: 'string' }, name: { type: 'string' }, tag: { type: 'string' }, text: { type: 'string' } }, required: ['kind'] },
         },
         enforce: {
           type: 'object',
           description: 'Checkable rule. protect_path{paths, mode?: "write" (default) | "read" (never read/open: Read, Grep, cat, sqlite3, cp from...) | "any"} | forbid_command{commands: each matches the leading words of every command in a shell line (after `&&`, `;`, `|`, `sudo`, `env X=1`; `python -m pip` counts as `pip`), not a substring: "pip install" blocks `pip install x` and `python -m pip install x` but not `uv pip install x`; "*" matches one word} | forbid_content{contains, paths?} | require_before{command, prerequisite}',
-          properties: { kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'] }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
+          properties: { kind: { type: 'string', enum: ENFORCE_KINDS.filter((k) => k !== 'avoid_command') }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'] }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } },
           required: ['kind'],
         },
         block: { type: 'boolean', description: 'true when the user asked for the rule to be blocked/enforced right away. Without it a rule only reminds on its first break, so for rules whose first break already does damage (push/deploy/publish to a protected target, deleting data, reading customer data) ask the user whether to block from the start.' },
@@ -52,6 +53,10 @@ const TOOLS = [
     },
   },
   { name: 'exception', description: 'Allow ONE action against an enforced rule because the user explicitly allowed it once in their latest message (any language). Call it before the action. ENGRAM checks that quote is in that message and that path/command is exactly what the rule protects; the grant covers the next matching action only and is logged in the rule history. Never call it on your own initiative.', inputSchema: { type: 'object', required: ['id', 'quote'], properties: { id: str('Rule id, e.g. mem_1a2b3c4d'), path: str('The exact file the user allowed (path rules)'), command: str('The exact command line the user allowed (command rules)'), quote: str("The user's exact words that allow it, copied from their latest message") } } },
+  { name: 'keep', description: 'Keep a record that is waiting (a rule ENGRAM wrote down from the user\'s message, or a likely lesson) as a rule in force. With alongside: settle a contradiction by saying both rules stand (they apply to different cases); only when the user says so.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Record id'), alongside: str('Id of the rule it contradicts, when the user says both stand') } } },
+  { name: 'dismiss', description: 'Drop a record that is waiting to be kept: what the user said was about the task at hand, not a lasting rule, or a likely lesson was a one-off. Nothing of it remains.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Record id') } } },
+  { name: 'rules', description: 'The rules in force, most important first (blocking, most broken, most used, newest), each with why, who said it and when, where it applies, when it ends and how it is checked. With path: only what applies there.', inputSchema: { type: 'object', properties: { path: str('A file or folder') } } },
+  { name: 'check', description: 'Hold what is staged in git (or a diff passed as text) against the rules in force, without changing anything. Reports each rule the changes break, with the file and line.', inputSchema: { type: 'object', properties: { diff: str('A unified diff to check instead of what is staged') } } },
   { name: 'recall', description: 'Search project memory. Empty query lists everything active.', inputSchema: { type: 'object', properties: { query: str('What to look for'), path: str('A file or folder to see what applies there'), all: { type: 'boolean' } } } },
   { name: 'forget', description: 'Permanently delete a memory (and every copy and reference). Only when the user asks.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id') } } },
   { name: 'retire', description: 'Stop applying a memory but keep it in history.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), reason: str('Why') } } },
@@ -73,6 +78,10 @@ function call(name, args) {
   switch (name) {
     case 'remember': return E.rememberOp(args, ctx).text;
     case 'exception': return E.exceptionOp(args, ctx);
+    case 'keep': return E.keepOp(args, ctx);
+    case 'dismiss': return E.dismissOp(args, ctx);
+    case 'rules': return E.rulesOp(args, ctx);
+    case 'check': return E.checkOp(args, ctx).text;
     case 'recall': return E.recallOp(args, ctx);
     case 'forget': return E.forgetOp(args, ctx);
     case 'retire': return E.retireOp(args, ctx);
@@ -104,7 +113,7 @@ rl.on('line', (line) => {
   if (id === undefined) return; // notification
   try {
     switch (method) {
-      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.0.0' } });
+      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.1.0' } });
       case 'ping': return reply(id, {});
       case 'tools/list': return reply(id, { tools: TOOLS });
       case 'tools/call': {

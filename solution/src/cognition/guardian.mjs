@@ -78,6 +78,14 @@ export function predicateMatch(m, a, session = {}) {
       const hits = contentHits(a.content, e.contains);
       return hits.length ? `adds ${hits.map((h) => `\`${h}\``).join(', ')} to ${a.paths[0] || 'a file'}` : null;
     }
+    case 'avoid_command': {
+      if (a.kind !== 'bash') return null;
+      const hit = e.commands.find((c) => runsCommand(a.command, c));
+      if (!hit) return null;
+      // The working form is the failed one plus what made the difference: when that is there, it is the working form.
+      if (e.needs?.length ? e.needs.every((w) => a.command.includes(w)) : a.command.includes(e.instead)) return null;
+      return `runs \`${hit}\`, a way that is known to fail here; \`${e.instead}\` works`;
+    }
     case 'require_before': {
       if (a.kind !== 'bash' || !runsCommand(a.command, e.command)) return null;
       const segs = commands(a.command).map((s) => s.join(' '));
@@ -108,15 +116,17 @@ export function effectiveLevel(m, config) {
  */
 export function evaluate(doc, root, toolName, input, session) {
   const a = describeAction(root, toolName, input);
-  const denies = [], warns = [];
+  const denies = [], warns = [], avoids = [];
   for (const m of doc.memories) {
     if (!m.enforce || !isEffective(m)) continue;
     const why = predicateMatch(m, a, session);
     if (!why) continue;
+    // A lesson about a way that fails is not a rule someone broke: it is held once, never counted.
+    if (m.enforce.kind === 'avoid_command') { avoids.push({ m, why, level: 'hold' }); continue; }
     const level = effectiveLevel(m, doc.config);
     (level === 'block' ? denies : warns).push({ m, why, level });
   }
-  return { action: a, decision: denies.length ? 'deny' : warns.length ? 'warn' : 'allow', denies, warns };
+  return { action: a, decision: denies.length ? 'deny' : warns.length ? 'warn' : 'allow', denies, warns, avoids };
 }
 
 /**
@@ -145,6 +155,24 @@ export function denyMessage(denies) {
   return `ENGRAM blocked this action before it ran.\n${lines.join('\n')}\n`
     + 'Do not retry it in another form (other tool, shell redirection, another path). Find a compliant alternative, '
     + 'or ask the user. If the user explicitly allowed this exact action once in their latest message (in any language), call the engram exception tool with {id, path or command, quote} and then retry it once. If they change the rule, record that with the engram remember tool (it supersedes the old rule) or they can run /engram:forget.';
+}
+
+/**
+ * A hold: the action is stopped once so that what applies to it is known before it runs, not after.
+ * (Context a PreToolUse hook adds reaches Claude with the tool result, which is too late for the
+ * first write of a new file or the first run of a command.) Repeating the same call goes through.
+ */
+export function holdMessage(items, a, render) {
+  const what = a.kind === 'bash' ? 'command' : 'change';
+  const lines = [`ENGRAM held this ${what} once, before it ran, so you know what applies to it first. It has not been made.`];
+  const rules = items.filter((x) => x.kind === 'rule'), lessons = items.filter((x) => x.kind === 'lesson'), avoids = items.filter((x) => x.kind === 'avoid');
+  if (rules.length) lines.push(`Recorded for ${a.paths[0] || 'this place'}:`, ...rules.map((x) => render(x.m)));
+  if (avoids.length) lines.push('Known to fail here:', ...avoids.map((x) => `${render(x.m)} (this ${what} ${x.why})`));
+  if (lessons.length) lines.push('Learned earlier about this command:', ...lessons.map((x) => render(x.m)));
+  lines.push(avoids.length
+    ? `Use the working form. If you have a reason to think the other one works now, repeat the same ${what}: it will run, and if it succeeds the lesson is retired.`
+    : `If the ${what} follows this, repeat the same call and it goes through. If not, adjust it first. This is shown once per session.`);
+  return lines.join('\n');
 }
 
 export function warnMessage(warns) {

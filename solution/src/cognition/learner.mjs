@@ -1,7 +1,7 @@
 // Learner (Project Immune System): turns failure -> fix -> success episodes into lessons.
 // Raw command output is never stored: only a failure category and a short, sanitized
 // detail (a port number, a module or command name) survive classification.
-import { signature, isReadOnly, runsCommand, parse } from '../core/shell.mjs';
+import { signature, isReadOnly, runsCommand, parse, mainWords, strip } from '../core/shell.mjs';
 import { scanString } from '../security/firewall.mjs';
 import { buildRecord, isEffective } from '../core/schema.mjs';
 import { nowIso, slug, clip } from '../core/util.mjs';
@@ -20,10 +20,26 @@ const RULES = [
   // Before test_failure: "smoke: FAIL - cannot open data/fixtures.json (no such file)" is a missing
   // prerequisite (fixtures, a generated file), not a failing test.
   ['file_missing', /(No such file or directory|\bENOENT\b|no such file|(cannot|could not|can't|unable to) (open|find|read|load|stat) ['"]?[\w./-]+\.\w+|file not found)/i],
+  // The runner found nothing to run: a wrong invocation (missing path, missing PYTHONPATH), not a failing test.
+  ['no_tests_ran', /(Ran 0 tests|no tests ran|collected 0 items|No tests found)/i],
   ['test_failure', /(\d+ (failed|failing)|tests? failed|FAIL\b|AssertionError|assert)/i],
 ];
 
-const LEARNABLE = new Set(['connection_refused', 'port_in_use', 'command_not_found', 'module_missing', 'env_missing', 'version_mismatch', 'permission', 'migration', 'file_missing']);
+// Signs of a failure in the output when the exit status cannot be trusted: a pipe or `;` hides it,
+// and some tools exit 0 having done nothing.
+const OUTPUT_SIGNS = /(command not found|No module named|ModuleNotFoundError|Ran 0 tests|no tests ran|npm ERR!|^error:|\bFAILED\b|Traceback \(most recent call last\)|is not recognized as|No such file or directory|\bERR_[A-Z_]{3,}|ELIFECYCLE|exited with code [1-9])/m;
+const DID_NOTHING = /(Ran 0 tests|no tests ran|collected 0 items)/;
+
+/** The output of a command that "succeeded" but did not: its text when it shows a failure, else null. */
+export function outputFailure(command, output) {
+  if (!signature(command) || isReadOnly(command)) return null;
+  // npm echoes the script it runs on lines starting with ">": not output of the command.
+  const text = String(output || '').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('>')).join('\n').slice(0, 20000);
+  if (DID_NOTHING.test(text)) return text;
+  return !parse(command).reliableExit && OUTPUT_SIGNS.test(text) ? text : null;
+}
+
+const LEARNABLE = new Set(['connection_refused', 'port_in_use', 'command_not_found', 'module_missing', 'env_missing', 'version_mismatch', 'permission', 'migration', 'file_missing', 'no_tests_ran']);
 const CONFIG_FILE = /(^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|Makefile|docker-compose[^/]*\.ya?ml|compose\.ya?ml|\.env\.example|\.nvmrc|\.tool-versions|tsconfig[^/]*\.json|jest\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|setup\.cfg|tox\.ini|Dockerfile)$/;
 
 export function classifyFailure(errorText) {
@@ -66,7 +82,8 @@ export function onFailure(session, command, errorText) {
   const f = classifyFailure(errorText);
   if (f.category === 'transient') return null;
   session.seq = (session.seq || 0) + 1;
-  const ep = { sig, category: f.category, detail: f.detail, seq: session.seq, at: nowIso() };
+  const typed = clip(mainWords(command).join(' '), 160);
+  const ep = { sig, category: f.category, detail: f.detail, seq: session.seq, at: nowIso(), ...(typed && !scanString(typed) ? { cmd: typed } : {}) };
   session.failures = [...(session.failures || []).filter((x) => x.sig !== sig), ep].slice(-10);
   return ep;
 }
@@ -120,6 +137,114 @@ export function resolveEpisode(session, command) {
   };
 }
 
+// ───────────────────────── another way of running it worked ─────────────────────────
+// `npm test` failed and `pnpm test` worked; `python -m unittest discover` ran nothing and
+// `PYTHONPATH=src python -m unittest discover -s tests` passed. The lesson is the working form, and
+// what made the difference. It also becomes a check: the form known to fail is held before it runs.
+
+/** Words left after env settings and runner prefixes ("npm run", "uv run", "python -m") are peeled off. */
+function peel(words) {
+  let w = [...words];
+  for (let hop = 0; hop < 3; hop++) {
+    const before = w.length;
+    while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0])) w = w.slice(1);
+    const a = (w[0] || '').toLowerCase().replace(/\.(exe|cmd)$/, ''), b = (w[1] || '').toLowerCase();
+    if (['npx', 'bunx', 'pnpx', 'dotenv'].includes(a)) w = w.slice(b === '--' ? 2 : 1);
+    else if (['npm', 'pnpm', 'yarn', 'bun'].includes(a)) w = w.slice(['run', 'exec', 'dlx', 'x', 'run-script'].includes(b) ? 2 : 1);
+    else if (/^(python[0-9.]*|py)$/.test(a) && b === '-m') w = w.slice(2);
+    else if (['uv', 'poetry', 'pipenv', 'pdm', 'hatch'].includes(a) && b === 'run') w = w.slice(2);
+    else if ((a === 'bundle' || a === 'mise') && b === 'exec') w = w.slice(w[2] === '--' ? 3 : 2);
+    else if (a === 'docker' && b === 'compose' && ['run', 'exec'].includes((w[2] || '').toLowerCase())) w = w.slice(4);
+    if (w.length === before) break;
+  }
+  return w;
+}
+
+/** If `fixed` is `failed` with words inserted (in order), the inserted groups; else null. */
+function inserted(failed, fixed) {
+  const groups = [];
+  let i = 0, cur = [];
+  const flush = () => { if (cur.length) groups.push(cur.join(' ')); cur = []; };
+  for (const w of fixed) {
+    if (i < failed.length && w === failed[i]) { i++; flush(); continue; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { flush(); groups.push(w); continue; } // each env setting is its own item
+    cur.push(w);
+  }
+  flush();
+  return i === failed.length && groups.length ? groups : null;
+}
+
+/** The form to hold later: the failed command's leading words, as the shell analyser sees them. */
+function failedForm(words) {
+  const s = strip(words);
+  const out = [];
+  for (const w of s) {
+    if (w.startsWith('-')) { if (out.length >= 2) break; continue; }
+    out.push(w);
+    if (out.length >= 4) break;
+  }
+  return out.join(' ');
+}
+
+const FAMILY = [
+  ['tests', /\b(test|tests|pytest|jest|vitest|unittest|mocha|rspec|phpunit|spec)\b/],
+  ['lint', /\b(lint|eslint|ruff|flake8|rubocop|clippy|stylelint)\b/],
+  ['build', /\b(build|compile|tsc|webpack|bundle)\b/],
+  ['migrations', /\bmigrat\w*\b/],
+  ['install', /\b(install|sync|restore|bootstrap)\b/],
+];
+const familyOf = (words) => { const t = words.join(' ').toLowerCase(); return FAMILY.find(([, re]) => re.test(t))?.[0] || null; };
+const HOW = { tests: 'Run the tests with', lint: 'Lint with', build: 'Build with', migrations: 'Run the migrations with', install: 'Install dependencies with' };
+
+/**
+ * A command just succeeded. Did a different way of running the same thing fail shortly before?
+ * Returns a lesson candidate (with `provisional: true` when only the task family links the two), or null.
+ */
+export function resolveAlternative(session, command) {
+  if (!parse(command).reliableExit) return null;
+  const fixed = mainWords(command);
+  const fixedText = clip(fixed.join(' '), 160);
+  if (!fixed.length || scanString(fixedText)) return null;
+  const recent = (session.failures || []).filter((f) => f.cmd && f.cmd !== fixedText && (session.seq || 0) - f.seq <= 12
+    // A failing test or a compile error is fixed in the code, and so is anything edited in between.
+    && !['test_failure', 'build_error', 'transient'].includes(f.category)
+    && !(session.actions || []).some((a) => a.kind === 'edit' && a.seq > f.seq));
+  for (const ep of recent.reverse()) {
+    const failed = ep.cmd.split(' ');
+    const sameTail = peel(failed).join(' ') === peel(fixed).join(' ') && peel(failed).length > 0;
+    const ins = inserted(failed, fixed);
+    const tail = peel(fixed);
+    const runner = sameTail ? fixed.slice(0, fixed.length - tail.length).filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)).join(' ') : '';
+    const why = ep.category === 'other' ? 'failed here' : `failed here (${describe(ep)})`;
+    let statement, needs, provisional = false;
+    if (sameTail && runner && (!ins || ins.every((g) => !g.includes('=') && !g.startsWith('-')))) {
+      statement = `Use \`${fixedText}\`, not \`${ep.cmd}\`: \`${ep.cmd}\` ${why} and \`${fixedText}\` worked.`;
+      needs = [runner];
+    } else if (ins) {
+      statement = `Run it as \`${fixedText}\`. It needs ${ins.map((g) => `\`${g}\``).join(' and ')}: without ${ins.length > 1 ? 'them' : 'it'}, \`${ep.cmd}\` ${why}.`;
+      needs = ins;
+    } else {
+      // Different programs for the same task ("npm test" failed, "make test" passed): likely, not certain.
+      const fam = familyOf(failed);
+      if (!fam || fam !== familyOf(fixed)) continue;
+      statement = `${HOW[fam]} \`${fixedText}\`: \`${ep.cmd}\` ${why}.`;
+      needs = [fixed.filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))[0]];
+      provisional = true;
+    }
+    const form = failedForm(failed);
+    if (!form || scanString(statement)) continue;
+    session.failures = session.failures.filter((f) => f !== ep);
+    return {
+      type: 'lesson', subject: `cmd ${ep.sig}`, statement, confidence: provisional ? 'low' : 'medium',
+      reason: `Observed: one way of running it failed and another worked (${describe(ep)}).`,
+      trigger: { command: form }, scope: { keywords: form.split(' ').slice(0, 2) },
+      enforce: { kind: 'avoid_command', commands: [form], instead: fixedText, needs },
+      category: ep.category, provisional,
+    };
+  }
+  return null;
+}
+
 /** Store or reinforce a lesson. Lessons are advisory: observed authority never blocks. */
 export function storeLesson(doc, cand, sessionId) {
   const existing = doc.memories.find((m) => m.type === 'lesson' && isEffective(m) && m.trigger?.command === cand.trigger.command);
@@ -135,6 +260,8 @@ export function storeLesson(doc, cand, sessionId) {
     return { action: 'reinforced', record: existing };
   }
   const rec = buildRecord(cand, { authority: 'observed', role: 'observed', sessionId });
+  // Linked only by the kind of task: kept apart until someone says it is a lesson and not a one-off.
+  if (cand.provisional) { rec.lifecycle = { state: 'candidate', reason: 'provisional: waiting to be kept or dismissed', at: rec.createdAt }; rec.provisional = true; }
   doc.memories.push(rec);
   doc.counters.lessonsLearned++;
   return { action: 'created', record: rec };

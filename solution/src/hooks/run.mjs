@@ -29,7 +29,8 @@ async function main() {
     switch (event) {
       case 'SessionStart': {
         r = sessionStart(input);
-        emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: r.context } });
+        // systemMessage is shown to the person at the keyboard; additionalContext goes to Claude.
+        emit({ ...(r.userMessage ? { systemMessage: r.userMessage } : {}), hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: r.context } });
         break;
       }
       case 'UserPromptSubmit': {
