@@ -1,9 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Write(/.worklog/**)",
-      "Edit(/.worklog/**)",
-      "Bash(date -u:*)"
-    ]
-  }
-}
