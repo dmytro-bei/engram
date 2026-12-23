@@ -40,7 +40,98 @@ export function classifyPrompt(prompt) {
   return { decision, strong: decision && strong, correction: CORRECTION_CUES.test(p) };
 }
 
-/** Read the user's recent typed messages from Claude Code's own transcript (read-only, never copied). */
+// ───────────────────────── Whose words are they? ─────────────────────────
+// Claude Code runs the prompt hook for, and writes to its journal as "user" entries, text that no
+// person typed: a background task's report, a subagent's hand-back, a message from another session,
+// a reminder the harness adds, the summary it writes when it compacts a conversation. None of that
+// is the user, and none of it may be read as the user.
+//
+// The hook's input does not say who wrote the prompt. It has no origin field (hooks reference, and a
+// live run on Claude Code 2.1.356), its prompt_id is the id of the turn the person started, and the
+// journal does not hold the message yet when the hook runs. So for the prompt the text has to tell.
+// Journal entries do carry an origin and flags, and what those say wins over how a text looks.
+
+/** Wrappers Claude Code is known to put around a message from somebody other than the person. */
+const FOREIGN = new Set(['task-notification', 'cross-session-message', 'agent-message', 'side-sessions-event', 'ci-monitor-event']);
+// A harness tag at the very start of a text: a lowercase name with a hyphen or an underscore in it
+// (<task-notification>, <system-reminder id="…">, <ide_opened_file>), also spelled <\name>.
+const OPENS = /^<\\?([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)(?=[\s>/])[^>]*>/;
+// Lines the harness puts in front of such a message.
+const LEAD_INS = [/^\[SYSTEM NOTIFICATION\b/i, /^Another Claude session sent a message[^\n]{0,80}\n\s*<\\?[a-z][a-z0-9]*[-_]/i];
+const closingTags = (name) => new RegExp(`<\\\\?/${name}(?=[\\s>])[^>]*>`, 'g');
+
+/**
+ * Splits a text into what the person wrote and what they did not.
+ *  - A text that opens with a wrapper for somebody else's message is theirs from its first character
+ *    to its last. Nothing after a closing tag is kept: the text inside can contain that tag, and
+ *    would otherwise pass its own tail off as the person's words.
+ *  - Reminder blocks in front of the person's words are dropped, up to the LAST closing tag in the
+ *    text, for the same reason. What follows is the person's.
+ *  - Anything else is the person's, tags and all: a tag in the middle of a sentence is a word.
+ * `foreign` says the text is somebody else's message, as opposed to context the harness adds.
+ */
+function sift(text) {
+  let t = String(text), cut = false;
+  for (;;) {
+    const s = t.replace(/^\s+/, '');
+    if (LEAD_INS.some((re) => re.test(s))) return { words: '', foreign: true };
+    const name = OPENS.exec(s)?.[1];
+    // A block the person pasted is part of their message; where pasted text must not count, it is cut there.
+    if (!name || /^pasted[-_]/.test(name)) return { words: cut ? s : t, foreign: false };
+    if (name !== 'system-reminder') {
+      if (FOREIGN.has(name)) return { words: '', foreign: true };
+      // A tag of that shape, closed further on, that the list above does not know: a wrapper Claude
+      // Code has added since. Unclosed, it is something the person typed ("<my-widget> is broken").
+      return closingTags(name).test(s) ? { words: '', foreign: false } : { words: cut ? s : t, foreign: false };
+    }
+    let end = -1;
+    for (const m of s.matchAll(closingTags(name))) end = m.index + m[0].length;
+    if (end < 0) return { words: '', foreign: false };
+    t = s.slice(end); cut = true;
+  }
+}
+
+/** What is known about a message besides its text (a journal entry, the hook's input). A missing field says nothing. */
+function fromPerson(meta) {
+  if (!meta || typeof meta !== 'object') return true;
+  const kind = typeof meta.origin === 'string' ? meta.origin : meta.origin?.kind;
+  if (kind != null && kind !== 'human') return false;
+  return !(meta.isCompactSummary || meta.isMeta || meta.isSidechain || meta.promptSource === 'system');
+}
+
+/**
+ * The words the person typed in `text`, or '' when the text is not theirs. The one place that decides
+ * it, for the prompt hook and for every read of the journal. `meta` is whatever else is known about
+ * the message: a journal entry, or the hook's input.
+ */
+export function humanWords(text, meta) {
+  if (typeof text !== 'string' || !fromPerson(meta)) return '';
+  return sift(text).words;
+}
+
+/** The person's words in one journal entry ('' for an entry they did not write). */
+function wordsOf(e) {
+  if (e?.type !== 'user' || !fromPerson(e)) return '';
+  const c = e.message?.content;
+  if (typeof c === 'string') return sift(c).words;
+  if (!Array.isArray(c)) return '';
+  // Text blocks only: tool_result blocks (file contents, command output) are NOT the user. Each block
+  // is read on its own, since a block boundary is the harness's and no text can forge one. A block that
+  // carries somebody else's message makes the whole entry theirs.
+  const parts = [];
+  for (const b of c) {
+    if (b?.type !== 'text' || typeof b.text !== 'string') continue;
+    const r = sift(b.text);
+    if (r.foreign) return '';
+    if (r.words.trim()) parts.push(r.words);
+  }
+  return parts.join('\n');
+}
+
+/** A text without the blocks the person pasted into it: they put them there, but did not write them. */
+export const withoutPastes = (text) => String(text || '').replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, ' ');
+
+/** What the person recently typed, newest first, from Claude Code's own journal (read-only, never copied). */
 export function recentUserTexts(transcriptPath, maxMessages = 12) {
   if (!transcriptPath) return [];
   let raw;
@@ -58,14 +149,8 @@ export function recentUserTexts(transcriptPath, maxMessages = 12) {
     if (texts.length >= maxMessages) break;
     if (!line.includes('"user"')) continue;
     let e; try { e = JSON.parse(line); } catch { continue; }
-    if (e.type !== 'user' || e.isMeta || e.isSidechain) continue;
-    const c = e.message?.content;
-    if (typeof c === 'string') { if (!c.startsWith('<')) texts.push(c); continue; }
-    if (Array.isArray(c)) {
-      // Only text the user typed. tool_result blocks (file contents, command output) are NOT the user.
-      const t = c.filter((b) => b?.type === 'text' && typeof b.text === 'string' && !b.text.startsWith('<')).map((b) => b.text).join('\n');
-      if (t) texts.push(t);
-    }
+    const t = withoutPastes(wordsOf(e)).trim();
+    if (t) texts.push(t);
   }
   return texts;
 }
@@ -93,7 +178,8 @@ function tailEntries(transcriptPath, bytes = 1_500_000) {
   return out;
 }
 
-const typedText = (e) => {
+/** Claude's own text in a journal entry. */
+const saidText = (e) => {
   const c = e.message?.content;
   if (typeof c === 'string') return c.startsWith('<') ? '' : c;
   return Array.isArray(c) ? c.filter((b) => b?.type === 'text' && typeof b.text === 'string' && !b.text.startsWith('<')).map((b) => b.text).join('\n') : '';
@@ -101,14 +187,15 @@ const typedText = (e) => {
 
 /**
  * What Claude last said to the user. With beforeLastUser, what it said right before the user's
- * latest message (during a turn, Claude's own words of that turn do not count).
+ * latest message (during a turn, Claude's own words of that turn do not count). A report, a
+ * reminder or a summary in between is not a message of the user's and does not move that point.
  */
 export function lastAssistantText(transcriptPath, { beforeLastUser = false } = {}) {
   let passedUser = !beforeLastUser;
   for (const e of tailEntries(transcriptPath)) {
-    if (e.type === 'user') { if (typedText(e)) passedUser = true; continue; }
+    if (e.type === 'user') { if (wordsOf(e).trim()) passedUser = true; continue; }
     if (e.type !== 'assistant' || !passedUser) continue;
-    const t = typedText(e);
+    const t = saidText(e);
     if (t.trim()) return t.slice(-6000);
   }
   return '';

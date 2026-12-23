@@ -12,7 +12,7 @@ import { remember as libRemember, settleProvenance, forget as libForget, similar
 import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, holdMessage, describeAction, predicateMatch, effectiveLevel, canBlock } from './cognition/guardian.mjs';
-import { classifyPrompt, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, lastAssistantText, isAgreement, proposalIn, GENERATED_START, GENERATED_END } from './cognition/observer.mjs';
+import { classifyPrompt, humanWords, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, lastAssistantText, isAgreement, proposalIn, GENERATED_START, GENERATED_END } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, resolveAlternative, outputFailure, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
 import { lastingIn, draft, handsOffTarget, swapOf } from './cognition/scribe.mjs';
 import { checkDiff, stagedDiff, installGitHook } from './cognition/check.mjs';
@@ -96,6 +96,7 @@ export function recordMetric(root, hook, ms, extra = {}) {
       const h = m.hooks[hook] || (m.hooks[hook] = { n: 0, totalMs: 0, maxMs: 0 });
       h.n++; h.totalMs += ms; h.maxMs = Math.max(h.maxMs, ms);
       if (extra.injectedChars) { const ic = m.injectedChars; ic.n++; ic.total += extra.injectedChars; ic.max = Math.max(ic.max, extra.injectedChars); }
+      if (extra.notUser) m.notUser = (m.notUser || 0) + 1;
       safeWriteJson(root, 'metrics.json', m);
     });
   } catch { /* metrics are best effort */ }
@@ -765,10 +766,18 @@ function namedRules(doc, prompt) {
 
 export function userPrompt(input) {
   const root = projectRoot(input.cwd);
+  // Claude Code runs this hook for messages nobody typed, too: a background task's report, a
+  // subagent's hand-back, another session's message. Only the person's words are read from here on.
+  // A message with none of them is left alone altogether: nothing in it is recorded or acted on (a
+  // counter of such messages is all that moves), and what
+  // the person set in their own turn (a one-off exception, a rule waiting to be kept or dismissed)
+  // stays exactly as it was.
+  const raw = String(input.prompt || '');
+  const prompt = humanWords(raw, input);
+  if (raw.trim() && !prompt.trim()) return { root, notUser: true };
   loadKnownValues(root);
   let { doc, changes } = maybeReconcile(root);
   const sess = loadSession(root, input.session_id);
-  const prompt = String(input.prompt || '');
   const cls = classifyPrompt(prompt);
   // What the hook wrote down in an earlier turn and nobody dismissed is kept as written.
   const leftover = keepRecords(root, (m) => m.provisional.by === 'scribe', 'kept: not dismissed');
@@ -1622,6 +1631,7 @@ export function metricsOp({ cwd } = {}) {
   if (m) {
     for (const [k, h] of Object.entries(m.hooks)) lines.push(`${k}: ${h.n} runs, avg ${Math.round(h.totalMs / h.n)} ms, max ${h.maxMs} ms`);
     if (m.injectedChars.n) lines.push(`Context injected: ${m.injectedChars.n} times, avg ${Math.round(m.injectedChars.total / m.injectedChars.n)} chars, max ${m.injectedChars.max}`);
+    if (m.notUser) lines.push(`Messages that were not the user's (task reports, other sessions, reminders), left alone: ${m.notUser}`);
   }
   return lines.join('\n');
 }

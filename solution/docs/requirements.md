@@ -36,3 +36,4 @@
 | 13 | Judges' gaps (1.0): script named in CLAUDE.md not followed on rename; replaced line kept loading; "yes, do that" not captured; new file got its rules late; hands-off rule without a path | done 2026-12-22 (1.1.0), each with a hook-level test |
 | 14 | Capture in code, typed commands, holds, command-pair lessons, commit check, team sharing, changed-back lines, published views (ideas from the *precedent* entry, written anew) | done 2026-12-22 (1.1.0) |
 | 15 | Live Claude Code run of the 1.1 features | **not done** |
+| 16 | Only a person's words are the user's: task reports, subagent hand-backs, other sessions' messages, reminders and compaction summaries record nothing and change no turn state | done 2026-12-23 (1.1.1), 14 hook-level tests; a live session with a real background agent: **not done** |

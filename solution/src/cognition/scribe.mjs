@@ -10,6 +10,11 @@
 // Everything here is pure text handling over the prompt plus read-only looks at the project
 // (does this folder exist, is there such a branch). English wording only; other languages go
 // through Claude and the remember tool, as before.
+//
+// The prompt it is given holds the person's words only: the engine drops reports, reminders and other
+// sessions' messages first (observer.humanWords), so nothing here has to guess whose a sentence is.
+import { withoutPastes } from './observer.mjs';
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { git } from '../core/git.mjs';
@@ -31,7 +36,7 @@ const WORK_VERB = /^(?:fix|add|remove|delete|run|update|upgrade|make(?! sure)|sh
 
 /** Sentences of a prompt, without pasted blocks. */
 export function sentencesOf(prompt) {
-  return String(prompt || '').replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, ' ')
+  return withoutPastes(prompt)
     .split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim().replace(LEAD_IN, '').trim()).filter(Boolean);
 }
 

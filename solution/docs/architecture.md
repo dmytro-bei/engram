@@ -9,7 +9,7 @@
 | Secret firewall | `src/security/firewall.mjs` | `scanString`, `scanValue`, `loadKnownValues`, `isSecretPath` |
 | Persistence | `src/core/store.mjs` | `transact(root, mutate)`, `transactPurge`, `safeWriteJson`, `safeWriteText`, `load` |
 | Schema | `src/core/schema.mjs` | `buildRecord` (allowlist + limits), `transition` (lifecycle), enums |
-| Observer | `src/cognition/observer.mjs` | `classifyPrompt`, `recentUserTexts`, `lastAssistantText`, `isAgreement`, `proposalIn`, `verifyFromUser`, `claudeMdRules`, `blocksOf`, `predicateFromText` |
+| Observer | `src/cognition/observer.mjs` | `humanWords` (whose words a text is), `withoutPastes`, `classifyPrompt`, `recentUserTexts`, `lastAssistantText`, `isAgreement`, `proposalIn`, `verifyFromUser`, `claudeMdRules`, `blocksOf`, `predicateFromText` |
 | Scribe | `src/cognition/scribe.mjs` | `lastingIn(prompt)` (the sentences that are lasting rules), `draft(root, sentence, next)` → candidate + `askFolder`, `reasonOf`, `endOf`, `swapOf`, `handsOffTarget` |
 | Librarian | `src/cognition/librarian.mjs` | `remember`, `settleProvenance`, `supersede`, `activate`, `contradictions`, `tellsToUse`, `ruleMeant`, `forget`, `similarity` |
 | Validator | `src/cognition/validator.mjs` | `checkExpiry`, `checkEvidence`, `reconcile`, `decay` |
@@ -31,13 +31,39 @@
 | Hook | Roles used | Output |
 |---|---|---|
 | `SessionStart` (startup/resume/clear/compact) | Team (read shared files), Observer (index CLAUDE.md, .claude/rules with `paths:` front matter, AGENTS.md, folder-level files, @imports; a line naming a file gets `file_exists` evidence), Validator (reconcile + decay), Instruction files (follow a committed rename), Reverted, Navigator | `additionalContext`: project profile, what git brought in from teammates, changes since last session, project-wide memories with reasons, lessons, scoped-area summary, open contradictions, changed-back lines, idle rules, outdated CLAUDE.md lines, enforced rules, how to record. `systemMessage` (to the person): the first-session note, team news, edits ENGRAM made to instruction files. Session counters (idle, unconfirmed lessons) advance on `startup`/`clear` only |
-| `UserPromptSubmit` | Validator (if >2 min since last), Scribe, Librarian, Navigator, Observer | a typed `/engram:` command is carried out and its result returned; "I told you…" about a known rule is counted as a violation; each lasting sentence is stored as a `candidate` record (`provisional`) and announced with its id; an agreement to Claude's proposal is pointed out; relevant memories not yet shown this session |
+| `UserPromptSubmit` | Observer (`humanWords` first: a message nobody typed ends here), Validator (if >2 min since last), Scribe, Librarian, Navigator | nothing at all for a task report, a subagent's hand-back, another session's message or a bare reminder (see *Whose words*); otherwise a typed `/engram:` command is carried out and its result returned; "I told you…" about a known rule is counted as a violation; each lasting sentence is stored as a `candidate` record (`provisional`) and announced with its id; an agreement to Claude's proposal is pointed out; relevant memories not yet shown this session |
 | `PreToolUse` (Edit/Write/MultiEdit/NotebookEdit/Bash/Read/Grep/Glob) | Guardian, Validator (re-check end conditions before any deny), Navigator | `permissionDecision: deny` + reason for a block; the same for a **hold** (once per session: path-scoped rules not yet shown before a change, a folder's written rules before the first write of a new file, a lesson before the command it is about), which lets the repeated call through; otherwise `additionalContext` (reminder, scoped rules on reads) |
 | `PostToolUse` (file tools, Bash, `remember`) | Observer (provenance, incl. agreement vs. Claude's proposal), Librarian (auto-supersession, contradictions), Instruction files (rewrite the replaced line), Learner (episodes, command pairs, output-only failures), Validator (reconcile right after `git merge`/`tag`/`rm`/`mv`…), Reverted (hash added lines) | provenance verdict; "learned" note; what was edited in the instruction files; a rule that just expired |
 | `PostToolUseFailure` (Bash) | Learner | matching earlier lesson, if any |
 | `Stop` | Librarian (activate this turn's provisional records, with supersession and line edits) | one `decision: block` for what still needs Claude or the user: a hands-off rule whose folder is unknown, a likely lesson, an agreement or complaint that was not recorded; never when `stop_hook_active` |
 
 ENGRAM never invokes a model and never spawns Claude, so its hooks cannot recurse. Events for its own MCP tools are ignored by `PreToolUse`.
+
+## Whose words
+
+Claude Code runs `UserPromptSubmit` for messages nobody typed. Its hooks reference says so for a scheduled task firing, a background subagent reporting back and a message from another session; background-task notices were seen arriving the same way. Its journal keeps all of them as `type: "user"` entries. One function, `humanWords(text, meta)` in the Observer, decides what of a text the person wrote, and everything that reads a prompt or the journal goes through it.
+
+What it can go by:
+
+| Where | What is known | Used |
+|---|---|---|
+| Hook input (`UserPromptSubmit`) | `prompt` and ids. No origin field. `prompt_id` is the id of the turn the person started, and the journal does not hold the message yet when the hook runs | the text |
+| Journal entry | `origin.kind` (`human`, `task-notification`, `peer`…), `promptSource`, `isMeta`, `isSidechain`, `isCompactSummary`. Undocumented, present in current builds | the fields first, then the text of each text block |
+
+The text rule (`sift`):
+
+1. A text that opens with a wrapper for somebody else's message is theirs from its first character to its last: `<task-notification>`, `<cross-session-message>`, `<agent-message>`, `<side-sessions-event>`, `<ci-monitor-event>` (also spelled `<\name>`), the `[SYSTEM NOTIFICATION …]` note, or "Another Claude session sent a message" followed by a wrapper. It is never tag-stripped, because the text inside can contain the closing tag.
+2. A text that opens with any other tag of that shape (a lowercase name with a hyphen or an underscore) which is closed further on is context in a wrapper this list does not know yet: dropped as well. Unclosed, it is something the person typed.
+3. `<system-reminder>` blocks in front are cut at the **last** closing tag in the text. What follows is examined again from rule 1, and is the person's if nothing else applies.
+4. Everything else is the person's, unchanged. A tag in the middle of a message is a word. A pasted block (`<pasted_content>`) is part of their message; `withoutPastes` removes it where pasted text must not count (capture, quote checks).
+
+The journal rule (`wordsOf`): an entry is skipped when `origin.kind` is present and not `human`, or when `isCompactSummary`, `isMeta`, `isSidechain` or `promptSource: "system"` is set. A missing field says nothing. Otherwise each text block goes through the text rule on its own, since a block boundary is the harness's and cannot be forged from inside a text; a block that carries somebody else's message makes the whole entry theirs.
+
+Callers:
+
+- `userPrompt`: a message with none of the person's words returns before any state is read. No reconcile, no putting leftover records in force, no reset of the turn's exception, captured ids, accepted proposal or reminders; only a counter in `metrics.json`.
+- `recentUserTexts`: quote verification (`verifyFromUser`) and "the user's latest message" for the `exception` tool.
+- `lastAssistantText`: what Claude said before the person's last message; a report or a summary in between does not move that point.
 
 ## Memory lifecycle
 

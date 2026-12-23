@@ -95,6 +95,17 @@ Outside `.engram/`, ENGRAM writes only these, and says so in the session each ti
 
 **Uninstall / remove memory:** `/plugin uninstall engram`, then delete `.engram/` in each project (`rm -rf .engram`), and, if you used them, run `/engram:publish off` first and delete `.git/hooks/pre-commit` (it starts with `# engram check`). To remove one memory: `/engram:forget <id>`. This rewrites `memory.json` and its backup and regenerates `MEMORY.md`, so no copy is left.
 
+## Whose words count
+
+Claude Code runs the `UserPromptSubmit` hook for more than what you type. A background task's report, a subagent's hand-back, a message from another session and the reminders Claude Code adds itself arrive the same way, and its journal keeps them as "user" entries. ENGRAM reads only what a person typed:
+
+- A message that opens with one of those wrappers is left alone as a whole: `<task-notification>`, `<agent-message>`, `<cross-session-message>`, `<side-sessions-event>`, `<ci-monitor-event>`, the `[SYSTEM NOTIFICATION …]` note, or any tag of that shape that is closed further on. Nothing in it is written down, counted as a broken rule, taken as a yes or run as an `/engram:` command. What you set in your own turn stays as it was: a one-off exception still holds, a rule waiting to be kept or dismissed is still waiting.
+- `<system-reminder>` blocks in front of your words are dropped and the rest is handled as usual, typed commands and `[engram:once …]` included.
+- Nothing after a closing tag inside such a message is trusted, because the text inside can contain that tag. A reminder is cut at the *last* closing tag for the same reason.
+- When a quote is checked against the journal, entries marked as not yours are skipped (`origin.kind` other than `human`, `isCompactSummary`, `isMeta`, `isSidechain`, `promptSource: system`), and so is text you pasted (`<pasted_content>`).
+
+The hook's own input has no field that says who wrote a prompt (hooks reference, and a live run on Claude Code 2.1.356), so for the prompt this is decided from the text. One function decides it everywhere: `humanWords` in `src/cognition/observer.mjs`. `/engram:metrics` counts the messages that were left alone.
+
 ## Secrets
 
 If anything ENGRAM keeps contains a secret, the challenge scores the try 0. The design treats that as the top requirement:
@@ -139,7 +150,7 @@ flowchart LR
 
 | Role | Module | Responsibility |
 |---|---|---|
-| Observer | `src/cognition/observer.mjs` | Spots decision-like and correction prompts, verifies provenance against the transcript (including an agreement against Claude's own proposal), indexes CLAUDE.md rules |
+| Observer | `src/cognition/observer.mjs` | Decides whose words a message is (`humanWords`), spots decision-like and correction prompts, verifies provenance against the transcript (including an agreement against Claude's own proposal), indexes CLAUDE.md rules |
 | Scribe | `src/cognition/scribe.mjs` | Reads a lasting rule out of one sentence: statement, reason, place, end condition, hands-off target, predicate |
 | Librarian | `src/cognition/librarian.mjs` | Dedup, near-dup merge, supersession, contradictions, revision history, hard delete |
 | Validator | `src/cognition/validator.mjs` | End conditions, evidence, moved files, decay |
@@ -205,10 +216,12 @@ Each one is implemented and tested (see the test report):
 
 Version 1.1 closes the gaps the hackathon judges found in 1.0 (a `CLAUDE.md` line naming a renamed script was not followed; a replaced line kept loading; "yes, do that" was not captured; a new file got its folder's rules too late; a hands-off rule without a path could only remind) and adopts the ideas of [precedent](https://github.com/BahaStriker/never-say-it-twice-starter), another entry to the same challenge: rules written down in code rather than by asking the model, holds before an action instead of context after it, typed commands answered by the hook, lessons from command pairs, the commit check, team sharing through git, changed-back lines and the published views. That repository carries no licence, so none of its code is used: each feature was written again for ENGRAM's own design, and some behave differently (a hold is once per session and never counts as a violation; a secret refuses the whole record instead of being cut out of it; sharing and publishing are off until asked for).
 
+Version 1.1.1 fixes one fault of 1.1.0: the prompt hook took Claude Code's own messages (a background task's report, a subagent's hand-back, another session's message) for yours and wrote parts of them down as rules in your name. See [Whose words count](#whose-words-count).
+
 ## Tests
 
 ```bash
-cd solution && npm test            # node --test tests/*.test.mjs (unit, hook-level scenarios, MCP over stdio): 81 tests
+cd solution && npm test            # node --test tests/*.test.mjs (unit, hook-level scenarios, MCP over stdio): 95 tests
 node tests/bench.mjs 200           # hook latency with 200 memories
 ```
 
@@ -217,6 +230,7 @@ The scenario tests drive `src/hooks/run.mjs` exactly as Claude Code does (JSON o
 ## Known limitations
 
 - Capture in code reads English sentence patterns. A rule said in another language, a rule spread over several messages, and an agreement to something Claude proposed still depend on Claude calling `remember` when the hook asks; the Stop-hook reminder makes a miss unlikely, but that part is model behaviour, not a guarantee. A sentence the hook wrote down wrongly is in force from the end of the turn unless Claude dismissed it: `/engram:rules` shows it and `/engram:end <id>` or `/engram:forget <id>` removes it.
+- Whose words a prompt is, is read from its text, because Claude Code does not tell the hook. Three consequences. A message of yours that *opens* with a harness-style tag which is closed later (`<my-widget …>…</my-widget> is broken, never…`) is taken for a wrapper and left alone, and words between two `<system-reminder>` blocks go with the blocks: start such a message with a word, or use `/engram:remember`. A message Claude Code delivers with no wrapper at all (a scheduled prompt firing, a message through a channel plugin) cannot be told from typing and is read as yours. And a wrapper Claude Code adds later, in a form that is neither listed, nor a closed tag of that shape, would be read as yours until the list is updated.
 - A hold costs one extra tool call: the first change in a folder with rules of its own, and the first run of a command with a lesson, are stopped once per session and go through when repeated. `engram config holdFirstWrite off` returns to reminders that arrive with the tool result.
 - An in-place edit replaces the whole line with the new rule in your words. If the old line also said something that still holds, that part is lost from the file (the old line stays in the record's history, `/engram:why <id>`). Lines that merely use the replaced thing (a command in backticks) are not rewritten by code; Claude is told to edit them.
 - `saidBy` is whatever `git config user.name` returns on the machine; it is a label, not proof of who typed.

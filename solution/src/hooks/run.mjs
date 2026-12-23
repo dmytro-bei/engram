@@ -66,7 +66,7 @@ async function main() {
     if (r && r.deny) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: r.deny } });
     return;
   }
-  if (r && r.root) recordMetric(r.root, event, Date.now() - t0, { injectedChars: (r.context || '').length });
+  if (r && r.root) recordMetric(r.root, event, Date.now() - t0, { injectedChars: (r.context || '').length, notUser: !!r.notUser });
 }
 
 main().then(() => process.exit(0), () => process.exit(0));

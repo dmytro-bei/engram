@@ -2,6 +2,35 @@
 
 Run: `cd solution && npm test` (Node v22.15.0, Windows 11, git 2.x). 2026-12-06.
 
+## 1.1.1 (2026-12-23): 95 / 95 pass
+
+`npm test` on Node v22.15.0, Windows 11: the 81 tests of 1.1.0, unchanged, plus 14 in `tests/provenance.test.mjs`.
+
+What was wrong: Claude Code's own messages (a background task's report, a subagent's hand-back, another session's message, a reminder) reach the prompt hook like a typed prompt, and 1.1.0 read them as the user's. Five false rules appeared in one real session. The tests were written first. Against the 1.1.0 code 11 of the 14 fail; the three that pass guard what already held (a person's own rule, a tag in the middle of a message, a wrapped "yes" is no agreement). All texts in the tests are made up.
+
+| Test | What it proves |
+|---|---|
+| service messages write nothing down | Seven shapes, each holding a sentence worded like a rule: a task report; the same inside a reminder; with the harness note in front; another session's message, plain and with escaped tags; a linked session's report; a subagent's hand-back. The hook answers nothing, no record exists after `Stop`, no byte of the text is in `.engram/` |
+| a reminder block in front of the person's words | One record, for what the person said, with their sentence as the quote; a typed `/engram:rules` and an `[engram:once …]` directive behind reminder blocks still work |
+| a person's own rule | Still written down: statement, reason, the sentence as the quote, explicit, in force after `Stop` |
+| text after a closing tag | A tail after a report, a report that closes its own tag early, a reminder closed early (also with a second block forged after it), another session closing its tag early: nothing is written |
+| no exception, no command | Fifteen attempts to carry `[engram:once mem_…]` or `/engram:end mem_…` in a report, another session's message or a reminder: the edit stays denied and the rule stays in force |
+| a complaint in a report | "I told you not to… again" in five wrappers: `violations` stays 0 and the rule does not start blocking; the same sentence typed by the person is counted |
+| a report mid-way | An exception the person granted survives a report and a hand-back and is still good for one action only; a rule waiting to be kept or dismissed is neither put in force nor dropped; `/engram:metrics` counts the four messages left alone |
+| agreement | "yes, do that" in a wrapper is nobody's yes; typed by the person it is pointed out |
+| exception tool | Allowing words found only in a task report, a linked session's report or another session's message: refused. The person's own words followed by a report and a compaction summary: granted |
+| remember: quote only in a report or a summary | Compaction summary (`isCompactSummary`), task report (`origin.kind: task-notification`), other session (`origin.kind: peer`), linked session's report (no origin, whole text in a reminder): not the user's words. The person's words behind a reminder block, in the same text or the same entry: verified |
+| remember: context blocks and pasted text | An editor-context block is dropped and the words beside it verify; its content, an entry carrying somebody else's message, and pasted text do not |
+| remember: agreement after a summary | The proposal checked is the one before the person's last message, not the one before a summary or a report |
+| a tag in the middle of a message | "What does the `<task-notification>` tag mean… From now on…": the rule is written down; markup at the start of a message (`<Button …>`) is the person's too |
+| `humanWords` | The one function: what comes back unchanged, what gives nothing, what is cut; journal fields win over the look of a text, and a missing field says nothing |
+
+**What the hook is given** (checked before anything else; names only, never a value). The hooks reference lists `session_id`, `prompt_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `prompt` and a few optional fields for `UserPromptSubmit`, and nothing that says where a prompt came from. A live run agreed. Claude Code 2.1.356, CLI, a typed prompt: `cwd, hook_event_name, permission_mode, prompt, prompt_id, session_id, transcript_path`. Desktop app, two real background-task notices and one subagent hand-back: the same plus `scratchpad_dir, session_title`, with the prompt opening on `<task-notification>` and `<agent-message>`. `prompt_id` was the id of the person's own turn, and the journal did not hold the message yet when the hook ran, so neither can stand in for an origin. Journal entries do carry one (`origin.kind`, `promptSource`, `isMeta`, `isCompactSummary`); those fields are undocumented.
+
+**Real messages, replayed.** The 11 distinct service messages Claude Code queued for the prompt hook in one real desktop session (6 task notices, 4 subagent hand-backs, 1 reminder) were fed to `src/hooks/run.mjs` in a throwaway project, followed by `Stop`; only counts were looked at. 1.1.0: 7 active records in the user's name. 1.1.1: none, and the hook answered nothing. The 6 messages the person typed in that session come back from `humanWords` unchanged.
+
+**Live run.** `./try-plugin <temp folder> -p "…"` loaded the plugin in a real Claude Code process and the prompt hook wrote the typed rule down, but the run stopped at sign-in (a program started from inside the desktop app cannot use its sign-in) before any model turn. **A session in which a real background agent finishes while 1.1.1 is loaded has therefore not been run.**
+
 ## 1.1.0 (2026-12-22): 81 / 81 pass
 
 `npm test` on Node v22, Windows 11. 60 tests carried over from 1.0 (11 of them rewritten where the behaviour changed on purpose, listed below) plus 21 new ones in `tests/capture.test.mjs` and `tests/team.test.mjs`. **The 1.1 behaviour has not been run through a full live Claude Code session**; these are hook-level tests through `src/hooks/run.mjs`. One headless `claude -p` run on 2026-12-22 confirmed only that the current Claude Code loads the plugin and that the prompt hook stores a rule from the message; it stopped at sign-in before the model answered, so holds, in-place edits and the `Stop` step were not seen live.
@@ -219,5 +248,7 @@ A live headless rehearsal of the demo flow in WSL (fresh synthetic copy, working
 
 ## Not verified here
 
+- 1.1.1: no real Claude Code session with a background agent, a second session or a linked session was run with the fix loaded (see the 1.1.1 section for what was run instead). Task notices and subagent hand-backs were seen live; the shapes of another session's message and of a linked session's report are taken from a description of real journals, not from messages seen here.
+- Whether Claude Code ever puts a harness block *after* a person's words in the same prompt string is unknown. Such a block would be read as part of their message.
 - Failure learning, end conditions, CLAUDE.md supersession and folder scoping were exercised live only through the hook-level tests and the earlier scripted sandbox run, not in a real `claude` session.
 - macOS/Linux runs: code is POSIX-neutral Node, but the suite has only run on Windows.

@@ -113,7 +113,7 @@ rl.on('line', (line) => {
   if (id === undefined) return; // notification
   try {
     switch (method) {
-      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.1.0' } });
+      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.1.1' } });
       case 'ping': return reply(id, {});
       case 'tools/list': return reply(id, { tools: TOOLS });
       case 'tools/call': {
