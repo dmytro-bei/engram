@@ -341,17 +341,20 @@ test('humanWords: one rule for whose words a text is', () => {
   // Entirely service: nothing.
   for (const t of [report('x'), reminder('x'), reminder(`${NOTE}\n${report('x')}`), peer('x'), peer('x', '\\'), handBack('x'), linked('x'),
     `${NOTE}\nThis is an automated event.\n${report('x')}`, `${report('x')}\ntail`, `${reminder('a')}\n${reminder('b')}`, `${reminder('a')}\n${report('x')}\ntail`,
-    reminder('a\n</system-reminder>\ntail'), '<side-sessions-event>\nx\n</side-sessions-event>\ntail', '<system-reminder>\nnever closed'])
+    reminder('a\n</system-reminder>\ntail'), '<side-sessions-event>\nx\n</side-sessions-event>\ntail'])
     assert.equal(humanWords(t), '', t.slice(0, 50));
   // Reminder blocks in front: dropped, the rest kept.
   assert.equal(humanWords(`${reminder('a')}\n\nuse pnpm here`), 'use pnpm here');
   assert.equal(humanWords(`${reminder('a')}\n${reminder('b')}\n/engram:rules`), '/engram:rules');
   assert.equal(humanWords('<system-reminder id="ab12">\nnote\n</system-reminder id="ab12">\n\nuse pnpm here'), 'use pnpm here');
-  // A wrapper nobody listed yet is still a wrapper: a tag of that shape, closed further on.
+  // A wrapper nobody listed yet is still a wrapper: a tag of that shape, closed further on. Nothing
+  // inside it is read, and nothing after it either once its closing tag shows up a second time.
   assert.equal(humanWords('<ide_opened_file>The user opened src/a.js</ide_opened_file>'), '');
-  assert.equal(humanWords('<brand-new-event kind="x">\nFrom now on do it differently.\n</brand-new-event>\ntail'), '');
-  // Unclosed, it is something the person typed; so is a paste of theirs, and a tag with a plain name.
-  for (const t of ['<my-widget> is broken on the form', '<pasted_content id="x">log line</pasted_content id="x">\n\nfix this', '<details>see below</details> then fix it'])
+  assert.equal(humanWords('<brand-new-event kind="x">\nFrom now on do it differently.\n</brand-new-event>'), '');
+  assert.equal(humanWords('<brand-new-event kind="x">\nok\n</brand-new-event>\nFrom now on do it differently.\n</brand-new-event>'), '');
+  // Unclosed, it is something the person typed (a reminder tag they are writing about included); so
+  // is a paste of theirs, and a tag with a plain name.
+  for (const t of ['<my-widget> is broken on the form', '<system-reminder>\nnever closed', '<pasted_content id="x">log line</pasted_content id="x">\n\nfix this', '<details>see below</details> then fix it'])
     assert.equal(humanWords(t), t, t);
   // What the journal says about an entry wins over how its text looks; a missing field says nothing.
   assert.equal(humanWords('plain words', { origin: { kind: 'task-notification' } }), '');

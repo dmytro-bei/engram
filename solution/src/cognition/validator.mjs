@@ -110,6 +110,16 @@ function deadScopePaths(root, m) {
     && (Array.isArray(m.scope.existed) ? m.scope.existed.includes(p) : (!/[*?{]/.test(scopeBase(p)) && everTracked(root, scopeBase(p)))));
 }
 
+/** End every rule that waits for one of these conditions, each just found met: [{ e, evidence }]. Mutates doc. */
+export function expireFor(doc, met) {
+  const by = new Map(met.map((x) => [JSON.stringify(x.e), x.evidence])), changes = [];
+  for (const m of doc.memories) {
+    const why = (isEffective(m) || m.lifecycle.state === 'stale') && (m.expires || []).map((e) => by.get(JSON.stringify(e))).find(Boolean);
+    if (why && transition(m, 'expired', why)) { doc.counters.expired++; changes.push({ id: m.id, change: 'expired', why, m }); }
+  }
+  return changes;
+}
+
 /**
  * Reconcile every memory against the project. Mutates doc. Returns a list of
  * {id, change, why} for the session report.

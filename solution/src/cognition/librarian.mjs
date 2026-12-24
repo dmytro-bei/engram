@@ -2,6 +2,8 @@
 // exact duplicate -> merge, near duplicate -> merge, same subject+family+scope -> supersede,
 // otherwise create. Every change is recorded in the memory's revision history.
 import { buildRecord, isEffective, transition, AUTHORITY_RANK } from '../core/schema.mjs';
+import { unnamedTargets, sameEnforce } from './predicates.mjs';
+import { negates, straight } from './wording.mjs';
 import { tokenize, jaccard, normalizeStatement, nowIso, clip, escapeRe } from '../core/util.mjs';
 
 const FAMILY = {
@@ -30,8 +32,10 @@ const NEGATION = /\b(never|not|don'?t|do not|no longer|must not|avoid|stop)\b/i;
 const REPLACED = /(?:(?<=[,;(—-]\s{0,3})not|(?<=\b(?:and|but)\s+)not|\binstead of|rather than|over|no longer|replac(?:e|es|ing)|switch(?:ed)? from)\s+(?:(?:plain|bare|raw|just|the|a|an|using|use)\s+)*`?([A-Za-z][\w.+-]{1,30})/i;
 /** The words of the replaced thing, or null: "uv, not plain pip" -> "pip". */
 export const replacedWord = (s) => REPLACED.exec(String(s || ''))?.[1]?.toLowerCase() || null;
+// With the forms that list does not hold: "aren't allowed", "no manual edits", "nobody".
+const saysNo = (s) => NEGATION.test(straight(s)) || negates(s);
 export function opposes(oldS, newS) {
-  if (NEGATION.test(oldS) !== NEGATION.test(newS)) return true;
+  if (saysNo(oldS) !== saysNo(newS)) return true;
   const w = replacedWord(newS);
   if (!w) return false;
   const old = new Set(tokenize(oldS));
@@ -46,9 +50,10 @@ function scopesOverlap(a, b) {
   return pa.some((x) => pb.some((y) => { const bx = base(x), by = base(y); return bx === by || bx.startsWith(by + '/') || by.startsWith(bx + '/') || x === y; }));
 }
 
-function mergeInto(target, rec, note, exact = true) {
-  target.usage++;
-  target.verifiedAt = nowIso();
+/** What a restatement adds to the record it lands on. `quote`: the words the record rested on before it. */
+function fill(target, rec, exact, quote = target.source.quote) {
+  // A rule of theirs without a folder holds everywhere: one is filled in only when the rule's own words name it.
+  if (AUTHORITY_RANK[target.source.authority] >= AUTHORITY_RANK.written && !target.scope.paths.length && unnamedTargets({ paths: rec.scope.paths }, [quote, target.statement]).length) rec.scope.paths = [];
   if (!target.reason && rec.reason) target.reason = rec.reason;
   if (!target.decidedOn && rec.decidedOn) target.decidedOn = rec.decidedOn;
   for (const k of ['paths', 'keywords', 'tools']) target.scope[k] = [...new Set([...(target.scope[k] || []), ...(rec.scope[k] || [])])].slice(0, 20);
@@ -57,13 +62,72 @@ function mergeInto(target, rec, note, exact = true) {
   if (exact && !target.enforce && rec.enforce) { target.enforce = rec.enforce; if (target.enforcement.level === 'none') target.enforcement.level = 'advisory'; }
   if (rec.enforcement.requested) target.enforcement.requested = rec.enforcement.requested;
   if (rec.confidence === 'high') target.confidence = 'high';
+}
+
+/**
+ * What was held back when a restatement landed on a stronger record, added once its quote was found
+ * in a message the person typed: the reason, the date, where it applies, search words, an end
+ * condition. Not the predicate and not a block request: what a rule of the user's checks has a check
+ * of its own (predicates.mjs).
+ */
+export function fillFromClaim(target, candidate, quote = target.source.quote) {
+  let rec;
+  try { rec = buildRecord({ ...candidate, type: candidate.type || target.type, statement: target.statement }, { authority: 'explicit', role: 'user' }); } catch { return; }
+  rec.enforce = null; rec.enforcement.requested = null;
+  fill(target, rec, false, quote);
+}
+
+/**
+ * `hold`: the restatement is a claim nobody has checked yet, and the record it lands on is stronger
+ * (the user's own rule, a written one). Then nothing is taken from it here, least of all what decides
+ * what the rule enforces or when it ends: the hook that checks the claim adds it (fillFromClaim).
+ */
+function mergeInto(target, rec, note, exact = true, hold = false) {
+  target.usage++;
+  if (hold) {
+    // Said again by a call nobody has checked: one entry however often it is repeated, so that such
+    // calls cannot push what did happen to the rule out of its history.
+    const last = target.history[target.history.length - 1];
+    if (last?.change === 'confirmed') { last.at = nowIso(); return; }
+  } else fill(target, rec, exact);
+  target.verifiedAt = nowIso();
   target.rev++;
   target.history.push({ rev: target.rev, at: nowIso(), change: 'confirmed', note });
   if (target.history.length > 20) target.history = [target.history[0], ...target.history.slice(-19)];
 }
 
+/**
+ * The user says what until now was only Claude's inference: the record becomes theirs, and it says what
+ * they said. What Claude had put there (an exception in the wording, a reason, an end, a folder) does
+ * not become theirs with it; a check or a block request only when their words name it. `words`: what they
+ * said, where the record's own quote is not set yet.
+ */
+function takeOver(m, rec, words = []) {
+  if (m.source.role === 'claude' && m.type !== 'lesson') {
+    if (m.reason && m.reason !== rec.reason) m.history.push({ rev: m.rev, at: nowIso(), change: 'revised', note: clip(`a reason of Claude's own, not the user's: ${m.reason}`, 200) });
+    for (const k of ['statement', 'type', 'subject', 'reason', 'decidedOn', 'expires', 'scope']) m[k] = rec[k];
+    if (rec.enforce) m.enforce = rec.enforce;
+    else if (m.enforce && unnamedTargets(m.enforce, [rec.source.quote, rec.statement, ...words]).length) { m.enforce = null; m.enforcement.level = 'none'; }
+    m.enforcement.requested = rec.enforcement.requested || null;
+  }
+  m.source = rec.source;
+}
+
+/**
+ * A restatement that landed on an inference of Claude's was found in the user's words: the record
+ * becomes theirs. Until then it stays exactly what it was. What an earlier claim gave, one that could
+ * not be traced then (settleProvenance), need not be given again.
+ */
+export function adoptClaim(m, candidate, words = []) {
+  const before = m.source.unproven ? { reason: m.reason, decidedOn: m.decidedOn, expires: m.expires, scope: m.scope, enforce: m.enforce } : {};
+  const given = Object.fromEntries(Object.entries(candidate).filter(([, x]) => x != null && x !== ''));
+  let rec;
+  try { rec = buildRecord({ ...before, type: m.type, subject: m.subject, statement: m.statement, ...given }, { authority: 'explicit', role: 'user' }); } catch { return; }
+  if (AUTHORITY_RANK.explicit > AUTHORITY_RANK[m.source.authority]) takeOver(m, rec, words);
+}
+
 /** Restating a rule because it was broken counts as a violation of that rule. */
-function countViolation(m, why) {
+export function countViolation(m, why) {
   m.enforcement.violations++;
   m.enforcement.lastViolationAt = nowIso();
   m.history.push({ rev: m.rev, at: nowIso(), change: 'violation', note: clip(why, 120) });
@@ -97,22 +161,31 @@ export function remember(doc, candidate, opts = {}) {
 
   // 1. Exact or near duplicate -> merge. A near duplicate that says the opposite replaces it instead.
   const opposed = new Set();
+  const explicitIds = new Set((Array.isArray(candidate.supersedes) ? candidate.supersedes : candidate.supersedes ? [candidate.supersedes] : []).map(String));
   for (const m of live) {
     const exact = normalizeStatement(m.statement) === norm;
     const near = !exact && similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope);
     if (near && opposes(m.statement, rec.statement)) { opposed.add(m.id); continue; }
+    // A corrected rule is usually worded like the one it replaces: where the caller says that it
+    // replaces it, it is not the same rule said again.
+    if (explicitIds.has(m.id) && (near || (exact && rec.enforce && !sameEnforce(m.enforce, rec.enforce)))) continue;
     if (exact || (near && FAMILY[m.type] === FAMILY[rec.type])) {
-      mergeInto(m, rec, exact ? 'restated' : 'near-duplicate merged', exact);
-      if (AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority]) m.source = rec.source;
-      if (candidate.violation) countViolation(m, 'user restated the rule after it was broken');
+      // A claim that has not been checked yet takes nothing from a stronger record, and counts
+      // nothing against it: only the user saying so breaks a rule (the hook counts it once the
+      // quote is found in a message of theirs).
+      // Nor does it change what Claude inferred (adoptClaim does, once the claim is checked).
+      const hold = AUTHORITY_RANK[rec.source.authority] < AUTHORITY_RANK[m.source.authority] || (rec.source.authority === 'claimed' && m.source.role === 'claude');
+      mergeInto(m, rec, exact ? 'restated' : 'near-duplicate merged', exact, hold);
+      if (!hold && AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority]) takeOver(m, rec, opts.words);
+      if (candidate.violation && rec.source.authority === 'explicit') countViolation(m, 'user restated the rule after it was broken');
       doc.counters.merged++;
-      const sup = explicitSupersede(doc, candidate, m);
+      // Nor does an unchecked claim end another rule in this one's name.
+      const sup = hold ? [] : explicitSupersede(doc, candidate, m);
       return { action: exact ? 'confirmed' : 'merged', record: m, superseded: sup, related: [] };
     }
   }
 
   // 2. Explicit supersession requested by the caller, or same subject/family/scope.
-  const explicitIds = new Set((Array.isArray(candidate.supersedes) ? candidate.supersedes : candidate.supersedes ? [candidate.supersedes] : []).map(String));
   const superseded = [];
   for (const m of live) {
     const auto = (m.subject === rec.subject && FAMILY[m.type] === FAMILY[rec.type] && scopesOverlap(m.scope, rec.scope) && m.type !== 'lesson') || opposed.has(m.id);
@@ -142,35 +215,50 @@ export function remember(doc, candidate, opts = {}) {
 
 /**
  * Called after the remember tool returns, once the hook has checked the user's own words.
- * verified=true  -> authority explicit (eligible for enforcement).
- * verified=false -> authority inferred; any supersession of a stronger record is undone.
+ * verified=true  -> authority explicit (eligible for enforcement). A record set aside for a rule it was to
+ *                   replace, because its first call could not be traced, now replaces it.
+ * verified=false -> a record this call claimed for the user becomes an inference; any supersession
+ *                   of a stronger record is undone. A record that already stood as the user's is
+ *                   never taken from them by a call that cannot be traced: the hook does not come
+ *                   here for one, and nothing here would demote it either.
  */
 export function settleProvenance(doc, id, verified, quote) {
   const m = doc.memories.find((x) => x.id === id);
   if (!m) return null;
   if (verified) {
+    // Verified by its statement alone (no quote found), a record keeps the quote it already had.
+    const had = m.source.authority === 'explicit' ? m.source.quote : null;
     m.source.authority = 'explicit';
     m.source.role = 'user';
-    m.source.quote = quote ? clip(quote, 160) : null;
+    m.source.quote = quote ? clip(quote, 160) : had;
+    delete m.source.unproven;
+    if (m.lifecycle.state === 'candidate' && !m.provisional && m.supersedes.length && transition(m, 'active', 'confirmed in the user\'s words')) {
+      for (const o of doc.memories.filter((x) => m.supersedes.includes(x.id) && isEffective(x))) supersede(doc, o, m);
+    }
     if (m.enforce && m.enforcement.requested === 'block') m.enforcement.level = 'block'; // now the user's words, so it can block
     return m;
   }
-  if (m.source.role === 'user' || m.source.authority === 'claimed') {
+  if (m.source.authority === 'claimed') {
     m.source.authority = 'inferred';
     m.source.role = 'claude';
     m.source.quote = null;
+    m.source.unproven = true;
     m.enforcement.requested = null;
     for (const oid of m.supersedes) {
       const o = doc.memories.find((x) => x.id === oid);
       if (o && ['explicit', 'written'].includes(o.source.authority)) {
         transition(o, 'active', `restored: ${m.id} could not be traced to the user's words`);
         o.supersededBy = null;
+        if (o.enforce && o.enforcement.requested === 'block') o.enforcement.level = 'block';
         transition(m, 'candidate', `conflicts with ${o.id}, which the user stated; needs the user's confirmation`);
       }
     }
   }
   return m;
 }
+
+/** Are two rules of one kind (a type may change within it: a decision into a convention)? */
+export const sameFamily = (a, b) => FAMILY[a] === FAMILY[b];
 
 /** One record replaces another. */
 export function supersede(doc, old, keeper) {
@@ -193,7 +281,7 @@ export function activate(doc, rec, note = 'kept') {
     const near = !exact && similarity(m.statement, rec.statement).dup && scopesOverlap(m.scope, rec.scope);
     if (exact || (near && !opposes(m.statement, rec.statement) && FAMILY[m.type] === FAMILY[rec.type])) {
       mergeInto(m, rec, 'restated', exact);
-      if (AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority] && m.source.role !== 'claude_md') m.source = rec.source;
+      if (AUTHORITY_RANK[rec.source.authority] > AUTHORITY_RANK[m.source.authority] && m.source.role !== 'claude_md') takeOver(m, rec);
       doc.memories.splice(doc.memories.indexOf(rec), 1);
       doc.counters.merged++;
       return { action: 'merged', record: m, superseded: [] };
@@ -234,7 +322,7 @@ export function contradictions(doc, rec) {
     if ((rec.standsWith || []).includes(m.id) || (m.standsWith || []).includes(rec.id)) continue;
     const cmd = bans(rec).find((c) => tellsToUse(m.statement, c)) || bans(m).find((c) => tellsToUse(rec.statement, c));
     if (cmd) { out.push({ m, why: `one forbids \`${cmd}\`, the other says to use it` }); continue; }
-    if (NEGATION.test(m.statement) === NEGATION.test(rec.statement)) continue;
+    if (saysNo(m.statement) === saysNo(rec.statement)) continue;
     const B = new Set(tokenize(m.statement));
     const shared = [...A].filter((w) => B.has(w)).length;
     if (shared >= 3 && shared / Math.min(A.size, B.size) >= 0.75) out.push({ m, why: 'they say the opposite about the same thing' });

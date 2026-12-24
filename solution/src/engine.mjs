@@ -6,61 +6,88 @@ import path from 'node:path';
 import { projectRoot, storeDir, load, transact, transactPurge, safeWriteJson, safeWriteText, SecretRejected, withLock } from './core/store.mjs';
 import { loadKnownValues, scanValue } from './security/firewall.mjs';
 import { isEffective, transition, ValidationError, cleanEnforce, buildRecord, decidedOnLabel } from './core/schema.mjs';
-import { opposes } from './cognition/librarian.mjs';
-import { readJson, nowIso, clip, normalizeStatement, relToRoot, extractPaths, matchesAny } from './core/util.mjs';
-import { remember as libRemember, settleProvenance, forget as libForget, similarity, replacedWord, activate, supersede, tellsToUse, contradictions, ruleMeant } from './cognition/librarian.mjs';
-import { reconcile, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
+import { readJson, nowIso, clip, normText, normalizeStatement, relToRoot, extractPaths, matchesAny } from './core/util.mjs';
+import { opposes, sameFamily, adoptClaim, remember as libRemember, settleProvenance, countViolation, fillFromClaim, forget as libForget, similarity, replacedWord, activate, supersede, tellsToUse, contradictions, ruleMeant } from './cognition/librarian.mjs';
+import { reconcile, expireFor, decay, checkExpiry, scopePathExists } from './cognition/validator.mjs';
 import { rank, buildQuery, renderList, renderMemory, describeExpiry, inModelContext } from './cognition/navigator.mjs';
 import { evaluate, denyMessage, warnMessage, holdMessage, describeAction, predicateMatch, effectiveLevel, canBlock } from './cognition/guardian.mjs';
-import { classifyPrompt, humanWords, recentUserTexts, verifyFromUser, claudeMdRules, predicateFromText, lastAssistantText, isAgreement, proposalIn, GENERATED_START, GENERATED_END } from './cognition/observer.mjs';
+import { unnamedTargets, objection, sameEnforce, keepsChecks, addsOnlyBans } from './cognition/predicates.mjs';
+import { straight, leavesOutNo, contentWords, agrees } from './cognition/wording.mjs';
+export { unnamedTargets };
+import { classifyPrompt, humanWords, holdsQuote, withoutPastes, recentUserTexts, latestPerson, latestPersonWords, verifyFromUser, claudeMdRules, predicateFromText, lastAssistantText, isAgreement, accepts, agreesIn, bareYes, proposalIn, GENERATED_START, GENERATED_END } from './cognition/observer.mjs';
 import { onFailure, onSuccess, resolveEpisode, resolveAlternative, outputFailure, storeLesson, noteRepeatedFailure, describeFailure } from './cognition/learner.mjs';
-import { lastingIn, draft, handsOffTarget, swapOf } from './cognition/scribe.mjs';
+import { lastingIn, draft, handsOffTarget, swapOf, predicateOf } from './cognition/scribe.mjs';
 import { checkDiff, stagedDiff, installGitHook } from './cognition/check.mjs';
 import { sharingOn, setSharing, exportShared, importShared, announce } from './cognition/team.mjs';
 import { noteWritten, settleWritten, changedBack } from './cognition/reverted.mjs';
 import { replaceRule, replaceInRule, publishSection, publishFolderRules, isGeneratedRulesFile } from './core/instructions.mjs';
 import { signature, runsCommand, exitProbe, isReadOnly, parse as parseShell } from './core/shell.mjs';
 import { buildTwin, twinLine } from './core/twin.mjs';
-import { userName, renamedTo, everTracked, isRepo } from './core/git.mjs';
+import { userName, renamedTo, everTracked, isRepo, within, outOfTime } from './core/git.mjs';
 
 export const REMEMBER_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__remember$/;
 export const ENGRAM_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__/;
 export const EXCEPTION_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__exception$/;
+export const POLICY_TOOL_RE = /^mcp__plugin_[A-Za-z0-9_-]+_engram__policy$/;
 
-const normWords = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
 
 /**
  * One-off exception asked for by Claude through the exception tool. Language-independent checks only:
  * the quote must be in the user's latest message, and the target must be exactly what the rule protects.
  * Whether those words grant an exception is Claude's reading; the quote is kept in the rule's history.
  */
-export function grantException(root, sess, { id, path: p, command, quote } = {}, lastUserText) {
+export function grantException(root, sess, { id, path: p, command, quote } = {}, lastUserText, lastUserMessage = null) {
   const doc = load(root);
   const rule = doc.memories.find((m) => m.id === String(id || '') && isEffective(m) && m.enforce);
   if (!rule) return { ok: false, why: `there is no active enforced rule ${id || '(no id)'}.` };
-  const q = normWords(quote);
-  if (!q || !lastUserText || !normWords(lastUserText).includes(q)) return { ok: false, why: 'the quote is not in the user\'s latest message. Only the user can allow an exception, in their own words.' };
+  // What the person allowed, they allowed for the request they were making. Once that turn has ended
+  // (Stop), a report or another session starting the next one cannot draw on their words again. A
+  // message of theirs that is newer than the one the ended request began with is a request of its own.
+  // With a request open, a journal whose latest message of theirs is still the old one says that what
+  // opened the request (a scheduled prompt with no wrapper) was not theirs.
+  const known = !!(sess.closedOn && lastUserMessage), newer = known && eventKey(lastUserMessage) !== sess.closedOn;
+  if (!newer && (known || sess.requestOpen === false)) return { ok: false, why: 'the request those words belonged to has ended. Only words in a request the user is making now can allow an exception.' };
+  // A short quote has to be words of its own ("ok" is not in "token").
+  const q = normText(quote), theirs = normText(lastUserText);
+  if (!q || !(q.length < 8 && /^[\p{Script=Latin}\p{Script=Cyrillic}\p{N} ]+$/u.test(q) ? ` ${theirs} `.includes(` ${q} `) : theirs.includes(q))) return { ok: false, why: 'the quote is not in the user\'s latest message. Only the user can allow an exception, in their own words.' };
+  if (leavesOutNo(lastUserText, quote)) return { ok: false, why: 'in the user\'s latest message those words stand behind a "no". Quote the whole sentence that allows the exception.' };
   if (!scanValue(quote).ok) return { ok: false, why: 'the quote looks like it holds a secret; quote only the words that allow the exception.' };
   const e = rule.enforce;
-  sess.exceptionFor = []; sess.exceptionPaths = []; sess.exceptionCommands = [];
-  let target;
+  // Everything is checked before the session changes: a refused call leaves an exception the person
+  // typed for this request exactly as it was.
+  let target, paths = [], commands = [];
   if (e.paths?.length) {
     const rel = p ? relToRoot(root, String(p)) : null;
     if (!rel || !(matchesAny(rel, e.paths) || matchesAny(`${rel}/x`, e.paths))) return { ok: false, why: `give the exact file the user allowed, inside ${e.paths.join(', ')}.` };
     const dir = fs.statSync(path.resolve(root, rel), { throwIfNoEntry: false })?.isDirectory();
-    sess.exceptionPaths = [dir ? `${rel.replace(/\/$/, '')}/` : rel];
+    paths = [dir ? `${rel.replace(/\/$/, '')}/` : rel];
     target = rel;
   } else if (e.kind === 'forbid_command' || e.kind === 'require_before') {
     const cmds = [...(e.commands || []), ...(e.command ? [e.command] : [])];
     if (!command || !cmds.some((c) => runsCommand(String(command), c))) return { ok: false, why: `give the exact command line the user allowed (one that runs ${cmds.map((c) => `\`${c}\``).join(', ')}).` };
-    sess.exceptionCommands = [String(command)];
+    commands = [String(command)];
     target = `\`${clip(command, 80)}\``;
   } else return { ok: false, why: 'this rule has no single target an exception can name.' };
-  sess.exceptionFor = [rule.id];
+  sess.exceptionFor = [rule.id]; sess.exceptionPaths = paths; sess.exceptionCommands = commands;
   sess.exceptionGrant = eventKey(crypto.randomUUID());
   transact(root, (d) => { const m = d.memories.find((x) => x.id === rule.id); if (m) m.history.push({ rev: m.rev, at: nowIso(), change: 'exception_granted', note: clip(`"${quote}" for ${target}`, 160) }); });
   return { ok: true, rule, target };
 }
+
+// ───────────────────────── what a rule of the user's checks ─────────────────────────
+/** A rule in force that is the user's own, or a written one: what it enforces is theirs to change. */
+const standing = (m) => !!m && isEffective(m) && ['explicit', 'written'].includes(m.source.authority);
+function setPredicate(m, e) {
+  m.enforce = e;
+  if (m.enforcement.level === 'none') m.enforcement.level = 'advisory';
+  delete m.askFolder;
+}
+
+/** Is what this record checks protected from a tool call? A rule in force; in the turn it was written down, a check that came from the user's own words. */
+const guarded = (m) => standing(m) || (!!m && isProvisional(m) && m.source.authority === 'explicit' && !!m.enforce);
+const notAppliedNote = (id, o) => (o.narrows
+  ? `ENGRAM: the rule to check that this call gave for [${id}] was not applied: with it [${id}] would no longer check what it checks now. A tool call can give a rule of the user's more to check, not less and not something else. What [${id}] checks, and whether it blocks, stay as they were. If the user wants it changed, record the corrected rule in their own words with supersedes:["${id}"], or they can end it with /engram:end ${id}.`
+  : `ENGRAM: the rule to check that this call gave for [${id}] was not applied: it names ${o.missing.slice(0, 4).map((x) => `"${clip(x, 60)}"`).join(', ')}, which neither the rule's own words nor the user's latest message name. What [${id}] checks, and whether it blocks, stay as they were. If the user wants this, ask them to name the path or command themselves, then call again.`);
 
 export function exceptionOp(args = {}) {
   return `Request recorded for [${args.id || '?'}]. ENGRAM now checks that the quote is in the user's latest message and that the target is what the rule protects; its note after this call says whether the exception was granted. Without a grant the rule applies as usual.`;
@@ -445,7 +472,7 @@ function capture(root, sess, prompt) {
   const found = lastingIn(prompt).slice(0, 3);
   if (!found.length) return [];
   const name = userName(root);
-  const made = [];
+  const made = [], again = [];
   try {
     transact(root, (d) => {
       for (const s of found) {
@@ -453,8 +480,10 @@ function capture(root, sess, prompt) {
         const quote = clip(s.text, 160);
         if (!scanValue({ c: dr.candidate, quote }).ok) { d.counters.secretRejections++; continue; }
         const norm = normalizeStatement(dr.candidate.statement);
-        // Already a rule (or already written down): restating it is not a second rule.
-        if (d.memories.some((m) => (isEffective(m) || isProvisional(m)) && (normalizeStatement(m.statement) === norm || (similarity(m.statement, dr.candidate.statement).dup && !opposes(m.statement, dr.candidate.statement))))) continue;
+        // Already a rule (or already written down): restating it is not a second rule. What Claude only
+        // inferred is no such rule: the user's sentence is written down and takes its place at Stop.
+        const known = d.memories.find((m) => (standing(m) || isProvisional(m)) && (normalizeStatement(m.statement) === norm || (similarity(m.statement, dr.candidate.statement).dup && !opposes(m.statement, dr.candidate.statement))));
+        if (known) { if (standing(known) && reworded(known.statement, dr.candidate.statement)) again.push({ m: known, said: quote }); continue; }
         let rec;
         try { rec = buildRecord(dr.candidate, { authority: 'explicit', role: 'user', sessionId: sess.id }); } catch { continue; }
         rec.source.quote = quote;
@@ -468,7 +497,14 @@ function capture(root, sess, prompt) {
       }
     });
   } catch (e) { if (!(e instanceof SecretRejected)) throw e; return []; }
+  // The user may be changing the rule or only repeating it: which one, only a reader can tell.
+  for (const { m, said } of again) made.push(`ENGRAM: the user's sentence "${clip(said, 140)}" is close to the rule on record, [${m.id}] "${clip(m.statement, 140)}", which stays as it is. If they changed the rule, call remember with the new statement, their sentence as quote and supersedes:["${m.id}"]. If they only repeated it, do nothing.${m.enforcement.requested === 'block' ? ' It blocks now, and so will the new one as long as it checks the same; pass block:false if a reminder is enough for them.' : ''}`);
   return made;
+}
+/** Does one of two near-identical rules hold a word of its own that the other lacks? */
+function reworded(a, b) {
+  const A = new Set(contentWords(a)), B = new Set(contentWords(b));
+  return [...A].some((w) => !B.has(w)) || [...B].some((w) => !A.has(w));
 }
 
 function captureNotes(made) {
@@ -497,7 +533,7 @@ const TYPED = /^\/engram:(rules|why|end|keep|dismiss|check|share|publish|remembe
 
 /** `/engram:remember <text>`: the user asked in so many words, so the text is stored as it stands. */
 function rememberTyped(root, text, sessionId) {
-  const t = text.trim();
+  const t = straight(text).trim();
   if (t.length < 6) return 'Nothing to remember: write the rule after the command, for example /engram:remember use pnpm, not npm, because of the lockfile.';
   const name = userName(root);
   const [first, ...rest] = t.split(/(?<=[.!?])\s+/);
@@ -676,6 +712,9 @@ export function sessionStart(input) {
   if (fresh) { try { back = changedBack(root, input.session_id); } catch { back = []; } }
 
   const sess = input.source === 'resume' ? loadSession(root, input.session_id) : { ...loadSession(root, input.session_id), injected: [] };
+  // A session taken up again under a new id, or after its file was cleaned away: what the journal
+  // already holds belongs to requests that are over.
+  if (sess.requestOpen === undefined && input.transcript_path) { sess.requestOpen = false; sess.closedOn = lastSaid(input.transcript_path); }
   const budget = doc.config.contextBudgetChars || 4000;
   const published = publishedStatements(files);
   const live = doc.memories.filter((m) => isEffective(m) && !inModelContext(m) && !published.has(normalizeStatement(m.statement)));
@@ -778,7 +817,9 @@ export function userPrompt(input) {
   loadKnownValues(root);
   let { doc, changes } = maybeReconcile(root);
   const sess = loadSession(root, input.session_id);
-  const cls = classifyPrompt(prompt);
+  // What the person typed, without what they pasted: a complaint or a "yes" inside a pasted log is not theirs.
+  const typedWords = withoutPastes(prompt);
+  const cls = classifyPrompt(typedWords);
   // What the hook wrote down in an earlier turn and nobody dismissed is kept as written.
   const leftover = keepRecords(root, (m) => m.provisional.by === 'scribe', 'kept: not dismissed');
   if (leftover.doc) doc = leftover.doc;
@@ -786,16 +827,20 @@ export function userPrompt(input) {
   sess.pendingNotes = [];
   sess.captured = [];
   sess.acceptedProposal = null;
+  // A message of the person's opens a request. It stays open until the turn ends (Stop).
+  sess.requestOpen = true;
   const typed = typedCommand(root, prompt, input);
   if (typed) {
     sess.flagged = false; sess.strongDecision = false; sess.rememberedThisTurn = true;
+    // Their next message ends an exception they did not use, whatever that message is.
+    sess.exceptionFor = []; sess.exceptionPaths = []; sess.exceptionCommands = []; sess.exceptionGrant = null;
     saveSession(root, sess);
     return { root, context: [...pendingNotes, typed].join('\n') };
   }
   sess.flagged = cls.decision || cls.correction;
   sess.strongDecision = !!(cls.strong || cls.correction);
   // A one-off exception the user grants in this request ("just this once, edit src/pricing/x")
-  // is not a violation. It names the rule's target; it ends with the next prompt.
+  // is not a violation. It names the rule's target; it ends with the turn, or with the next prompt.
   const directive = /^\[engram:once (mem_[a-f0-9]{8})(?: ([^\r\n\]]+))?\][ \t]*(?:\r?\n|$)/.exec(prompt);
   const exactPath = directive?.[2] ? relToRoot(root, directive[2]) : null;
   const rule = directive && doc.memories.find((m) => m.id === directive[1] && isEffective(m) && m.enforce);
@@ -813,7 +858,7 @@ export function userPrompt(input) {
   // "I told you not to touch billing again": the rule meant is counted as broken, in code.
   let corrected = null;
   if (cls.correction) {
-    const meant = ruleMeant(doc, prompt);
+    const meant = ruleMeant(doc, typedWords);
     if (meant) {
       let n = 0, blocks = false;
       doc = transact(root, (d) => {
@@ -830,11 +875,12 @@ export function userPrompt(input) {
     }
   }
   // A sentence whose wording sets a lasting rule is written down here, in code, before Claude acts.
-  const made = corrected || directive ? [] : capture(root, sess, prompt);
+  const captured = corrected || directive ? [] : capture(root, sess, prompt);
+  const made = captured.filter((m) => typeof m !== 'string'), again = captured.filter((m) => typeof m === 'string');
   sess.captured = made.map((m) => m.id);
   // "Yes, do that" after Claude proposed a lasting rule: the agreement is the decision.
   let proposal = null;
-  if (!made.length && !corrected && isAgreement(prompt)) {
+  if (!made.length && !corrected && accepts(typedWords)) {
     proposal = proposalIn(lastAssistantText(input.transcript_path));
     if (proposal && scanValue(proposal).ok) { sess.flagged = true; sess.strongDecision = true; sess.acceptedProposal = clip(proposal, 200); } else proposal = null;
   }
@@ -859,6 +905,7 @@ export function userPrompt(input) {
     out.push('ENGRAM: no memory matched automatically. If project rules or decisions may apply, call the engram recall tool using paths, command names, or search terms in the languages used in project memory.');
   }
   if (named.length) out.push(`ENGRAM: this request names what enforced rule(s) ${named.map((id) => `[${id}]`).join(', ')} protect. If, in this message and in any language, the user explicitly allows breaking one of them once, call the engram exception tool BEFORE the action with {id, path or command (the exact target), quote (the user's exact words that allow it)}. If they did not, follow the rule.`);
+  out.push(...again);
   if (corrected) out.push(corrected);
   else if (cls.correction) out.push('ENGRAM: the user may be correcting a repeated mistake. If it restates an existing rule, call remember with that rule and violation:true (repeated violations make ENGRAM block the action next time). If it is a new rule, record it.');
   else if (made.length) out.push(...captureNotes(made), ...outdatedLines(doc, made));
@@ -875,6 +922,106 @@ const eventKey = (id) => `v:${crypto.createHash('sha256').update(String(id)).dig
 
 const FILE_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 
+/**
+ * The string values of a few keys at the top level of a JSON object, and of its "tool_input" object,
+ * read from a text that may be cut off anywhere. Keys are taken where they stand as keys: text inside
+ * a string value, or a key of the same name deeper down, is never one of them.
+ */
+function headFields(text, wanted) {
+  const top = {}, input = {};
+  const stack = [];
+  const n = text.length;
+  let i = 0, key = null, expectKey = false, inInput = false;
+  while (i < n) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < n && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      if (j >= n) break; // the string was cut: nothing after it is known
+      const isKey = expectKey;
+      const keep = isKey || (key != null && wanted.includes(key) && (stack.length === 1 || (stack.length === 2 && inInput)));
+      let value = null;
+      if (keep) { try { value = JSON.parse(text.slice(i, j + 1)); } catch { value = null; } }
+      i = j + 1;
+      if (isKey) { key = value; expectKey = false; continue; }
+      if (keep && typeof value === 'string') { const into = stack.length === 1 ? top : input; if (!(key in into)) into[key] = value; }
+      key = null;
+      continue;
+    }
+    if (c === '{') { inInput = inInput || (stack.length === 1 && key === 'tool_input'); stack.push('o'); expectKey = true; key = null; }
+    else if (c === '[') { stack.push('a'); key = null; }
+    else if (c === '}' || c === ']') { stack.pop(); if (stack.length <= 1) inInput = false; key = null; }
+    else if (c === ',') { expectKey = stack[stack.length - 1] === 'o'; key = null; }
+    i++;
+  }
+  return { top, input };
+}
+
+const TOO_LARGE = 'ENGRAM blocked this action before it ran: the call is too large for ENGRAM to check (over 2 MB of input, or thousands of places in one command), and this project has rules that block. Do it in smaller parts, so each part can be checked.';
+/**
+ * A PreToolUse input that was cut at the size limit, so it is not valid JSON and cannot be read.
+ * Until 1.1.2 such a call went through unchecked: 2 MB of content was a way past a blocking rule.
+ * What stands in front of the cut is still known (where, which tool, which file), so a file tool is
+ * judged on its path. Where a blocking rule would need the part that was cut (what the content
+ * holds, what a command does, which file it is), the call is refused: it cannot be shown to be allowed.
+ */
+export function preToolOversized(head) {
+  const { top, input } = headFields(String(head || ''), ['cwd', 'session_id', 'tool_name', 'file_path', 'notebook_path']);
+  const tool = top.tool_name || null;
+  if (tool && ENGRAM_TOOL_RE.test(tool)) return { root: null };
+  const cwd = top.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
+  const root = projectRoot(cwd);
+  const doc = load(root);
+  const blocking = doc.memories.filter((m) => isEffective(m) && m.enforce && effectiveLevel(m, doc.config) === 'block');
+  const tooLarge = blocking.length ? { root, deny: TOO_LARGE } : { root };
+  if (!tool || tool === 'Bash') return tooLarge;
+  if (!FILE_TOOLS.includes(tool)) {
+    // Read, Grep, Glob: what they reach is in the pattern as well as in the path.
+    return blocking.some((m) => m.enforce.kind === 'protect_path' && ['read', 'any'].includes(m.enforce.mode)) ? tooLarge : { root };
+  }
+  const file = input.file_path || input.notebook_path;
+  if (!file) return tooLarge;
+  // A rule about what a file may hold cannot be checked without the content. Asked first: a call that
+  // is refused as too large must not use up an exception the person allowed for the file.
+  const rel = relToRoot(root, file);
+  if (blocking.some((m) => m.enforce.kind === 'forbid_content' && (!m.enforce.paths?.length || !rel || matchesAny(rel, m.enforce.paths)))) return tooLarge;
+  // The path is known, so rules about the path hold as for any other call, reminders and their count included.
+  return preTool({ cwd, session_id: top.session_id || undefined, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { file_path: file, notebook_path: file, content: '', old_string: '', new_string: '' } });
+}
+
+// Hold: context a PreToolUse hook adds reaches Claude with the tool's result, which is too late
+// for the first write in a folder with rules of its own, or the first run of a command a lesson
+// is about. So that first call is stopped once, with what applies as the reason; the retry passes.
+function holdOnce(root, doc, sess, { tool, a, hits, triggered, avoids, event, notes }) {
+  const changes = FILE_TOOLS.includes(tool) || (a.kind === 'bash' && a.command && !isReadOnly(a.command));
+  if (changes && doc.config.holdFirstWrite !== false) {
+    const seen = new Set(sess.injected || []);
+    const applies = (m) => m.scope.paths.length && a.paths.some((p) => matchesAny(p, m.scope.paths));
+    const items = [];
+    for (const h of hits) {
+      // A lesson about one failing form is held only for that form (below), not for the form that works.
+      if (triggered.has(h.m.id)) { if (h.m.enforce?.kind !== 'avoid_command' && !(sess.heldLessons || []).includes(h.m.id)) items.push({ kind: 'lesson', m: h.m }); } else if (applies(h.m) && !seen.has(h.m.id)) items.push({ kind: 'rule', m: h.m });
+    }
+    // A new file: Claude Code loads the folder's own rules files only after the write.
+    const creates = FILE_TOOLS.includes(tool) && a.paths.some((p) => !fs.existsSync(path.join(root, p)));
+    if (creates) for (const m of doc.memories) if (isEffective(m) && m.source.role === 'claude_md' && applies(m) && !seen.has(m.id) && items.length < 8) items.push({ kind: 'rule', m });
+    for (const x of avoids || []) if (![...(sess.heldAvoid || []), ...(sess.heldLessons || [])].includes(x.m.id) && !items.some((i) => i.m.id === x.m.id)) items.push({ kind: 'avoid', m: x.m, why: x.why });
+    if (items.length) {
+      const text = [holdMessage(items, a, (m) => renderMemory(m)), ...notes].join('\n');
+      const ids = items.map((i) => i.m.id);
+      sess.injected = [...new Set([...(sess.injected || []), ...items.filter((i) => i.kind === 'rule').map((i) => i.m.id)])];
+      sess.heldLessons = [...new Set([...(sess.heldLessons || []), ...items.filter((i) => i.kind === 'lesson').map((i) => i.m.id)])];
+      sess.heldAvoid = [...new Set([...(sess.heldAvoid || []), ...items.filter((i) => i.kind === 'avoid').map((i) => i.m.id)])];
+      if (event && scanValue(text).ok) sess.heldEvents = [...(sess.heldEvents || []), { key: eventKey(event), text }].slice(-3);
+      saveSession(root, sess);
+      markUsed(root, ids);
+      try { transact(root, (d) => { d.counters.holds = (d.counters.holds || 0) + 1; }); } catch { /* a counter only */ }
+      return { root, deny: text, hold: true };
+    }
+  }
+  return null;
+}
+
 export function preTool(input) {
   const root = projectRoot(input.cwd);
   const tool = input.tool_name;
@@ -888,45 +1035,91 @@ export function preTool(input) {
   const held = (sess.heldEvents || []).find((h) => input.tool_use_id && h.key === eventKey(input.tool_use_id));
   if (held) return { root, deny: held.text, hold: true };
   let res = evaluate(doc, root, tool, input.tool_input || {}, sess);
-  // A rule must stop blocking the moment its condition is met: re-verify before denying.
-  if (res.denies.length) {
-    let expired = false;
-    for (const { m } of res.denies) for (const e of m.expires) if (checkExpiry(root, e).state === 'met') expired = true;
-    if (expired) {
-      doc = transact(root, (d) => { reconcile(d, root); d.lastReconcileAt = nowIso(); return d; });
-      writeMemoryMd(root, doc);
-      res = evaluate(doc, root, tool, input.tool_input || {}, sess);
-    }
-  }
   const out = { root };
   const a = res.action;
   const episode = { tool, paths: a.paths.slice(0, 3), sig: a.command ? signature(a.command) : null, at: nowIso() };
   if (scanValue(episode).ok === false) { episode.sig = null; }
-  // Consume the grant under the store lock so parallel tool calls cannot share it.
+  // The rules among these that the user allowed to be broken once, by this very call.
   const grant = sess.exceptionGrant;
   const sessionKey = grant && eventKey(`exception-session:${sess.id}`);
-  const exc = new Set(grant && doc.consumedExceptions?.[sessionKey] !== grant ? sess.exceptionFor : []);
   const targets = sess.exceptionPaths || [];
   const cmdTargets = sess.exceptionCommands || [];
   const sameCmd = (x, y) => String(x || '').trim().replace(/\s+/g, ' ') === String(y || '').trim().replace(/\s+/g, ' ');
-  for (const { m } of [...res.denies, ...res.warns]) {
-    if (!exc.has(m.id)) continue;
-    // A command exception covers exactly that command line.
-    if (cmdTargets.length) { if (!a.command || !cmdTargets.some((c) => sameCmd(c, a.command))) exc.delete(m.id); continue; }
-    if (!m.enforce.paths?.length) continue;
-    if (!targets.length) { exc.delete(m.id); continue; }
-    const mode = m.enforce.mode || 'write';
-    const actualPaths = m.enforce.kind === 'protect_path'
-      ? [...(mode === 'read' ? [] : a.paths), ...(mode === 'write' ? [] : a.readPaths)]
-      : a.paths;
-    const affected = actualPaths.filter((p) => matchesAny(p, m.enforce.paths) || matchesAny(`${p}/x`, m.enforce.paths));
-    if (!affected.length || !affected.every((p) => targets.some((t) => t === p || t.endsWith('/') && (`${p}/` === t || p.startsWith(t))))) {
-      exc.delete(m.id);
+  const allowedOnce = ({ denies, warns }) => {
+    const exc = new Set(grant && doc.consumedExceptions?.[sessionKey] !== grant ? sess.exceptionFor : []);
+    for (const { m } of [...denies, ...warns]) {
+      if (!exc.has(m.id)) continue;
+      // A command exception covers exactly that command line.
+      if (cmdTargets.length) { if (!a.command || !cmdTargets.some((c) => sameCmd(c, a.command))) exc.delete(m.id); continue; }
+      if (!m.enforce.paths?.length) continue;
+      if (!targets.length) { exc.delete(m.id); continue; }
+      const mode = m.enforce.mode || 'write';
+      const actualPaths = m.enforce.kind === 'protect_path'
+        ? [...(mode === 'read' ? [] : a.paths), ...(mode === 'write' ? [] : a.readPaths)]
+        : a.paths;
+      const affected = actualPaths.filter((p) => matchesAny(p, m.enforce.paths) || matchesAny(`${p}/x`, m.enforce.paths));
+      if (!affected.length || !affected.every((p) => targets.some((t) => t === p || t.endsWith('/') && (`${p}/` === t || p.startsWith(t))))) {
+        exc.delete(m.id);
+      }
     }
+    return exc;
+  };
+  // A rule must stop applying the moment its end condition is met: it is checked again before a
+  // deny, and before a reminder too (a reminder counts the action as breaking the rule).
+  // Conditions that ask git take several processes each, and a hook that runs out of time blocks
+  // nothing. So every one is asked once, for rules that block for four seconds in all, for rules that
+  // only remind no more than three of them within two; what could not be asked still counts as in
+  // force. Only the rules that wait for a condition just found met end here: everything else is
+  // looked at when the next request or session starts. A call that is denied anyway does not wait
+  // for the reminders.
+  const ended = [];
+  for (const remind of [false, true]) {
+    if (remind && res.denies.length) { const exc = allowedOnce(res); if (res.denies.some((x) => !exc.has(x.m.id))) break; }
+    const rules = remind ? res.warns : res.denies, met = [], seen = new Set(), ctx = {};
+    if (!rules.some(({ m }) => m.expires.length)) continue;
+    let left = 3;
+    within(remind ? 2000 : 4000, () => {
+      for (const { m } of rules) for (const e of m.expires) {
+        const key = JSON.stringify(e), git = ['branch_merged', 'tag_exists'].includes(e.kind);
+        if (seen.has(key) || (git && (outOfTime() || (remind && left-- <= 0)))) continue;
+        seen.add(key);
+        const r = checkExpiry(root, e, ctx);
+        if (r.state === 'met') met.push({ e, evidence: r.evidence });
+      }
+    });
+    if (!met.length) continue;
+    doc = transact(root, (d) => { ended.push(...expireFor(d, met)); return d; });
+    writeMemoryMd(root, doc);
+    res = evaluate(doc, root, tool, input.tool_input || {}, sess);
   }
+  const endedNotes = ended.slice(0, 5).map((c) => `ENGRAM: [${c.id}] is now expired — "${clip(c.m.statement, 100)}" (${clip(c.why, 120)}). It no longer applies.`);
+  const exc = allowedOnce(res);
+  // More places in one command than can be looked up in time (thousands of `cd`): what else it writes to
+  // is not known, so an exception for one place does not let it through, and is not used up by it.
+  if (a.unread && res.denies.every((x) => exc.has(x.m.id)) && doc.memories.some((m) => isEffective(m) && m.enforce?.kind === 'protect_path' && effectiveLevel(m, doc.config) === 'block')) return { root, deny: [TOO_LARGE, ...endedNotes].join('\n') };
   const excused = [...res.denies, ...res.warns].filter((x) => exc.has(x.m.id));
   const excuseNote = [];
-  if (excused.length && res.denies.every((x) => exc.has(x.m.id)) && transact(root, (d) => {
+  const whole = res;
+  const covered = excused.length > 0 && res.denies.every((x) => exc.has(x.m.id));
+  if (covered) {
+    const warns = res.warns.filter((x) => !exc.has(x.m.id));
+    res = { ...res, denies: [], warns, decision: warns.length ? 'warn' : 'allow' };
+  }
+  // Context for this exact moment: rules scoped to the target file, lessons for this command.
+  // A lesson for this exact command is repeated right before it runs, even if it was shown at session start.
+  const triggered = new Set(doc.memories.filter((m) => m.trigger && a.command && runsCommand(a.command, m.trigger.command)).map((m) => m.id));
+  // A read-only command cannot break a rule that only protects writes: `ls -la config` gets no
+  // reminder about "never edit config/prices.json".
+  const writeOnly = a.kind === 'bash' && a.command && isReadOnly(a.command)
+    ? doc.memories.filter((m) => m.enforce?.kind === 'protect_path' && !m.enforce.mode).map((m) => m.id) : [];
+  const hits = res.decision === 'deny' ? [] : rank(doc, buildQuery({ paths: a.paths, tool, command: a.command }), {
+    exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id), ...writeOnly]), limit: 4, minScore: 3,
+  });
+  // A held call has not been made, so it is held before the exception for it is used up.
+  const hold = res.decision === 'allow' && holdOnce(root, doc, sess, { tool, a, hits, triggered, avoids: res.avoids, event: input.tool_use_id, notes: endedNotes });
+  if (hold) return hold;
+  // The grant is used up under the store lock, so parallel tool calls cannot share it.
+  if (covered && !transact(root, (d) => {
     const event = input.tool_use_id && eventKey(input.tool_use_id);
     if (event && d.seenEvents.includes(event)) return true;
     if (d.consumedExceptions?.[sessionKey] === grant || loadSession(root, input.session_id).exceptionGrant !== grant) return false;
@@ -937,14 +1130,12 @@ export function preTool(input) {
       m.history.push({ rev: m.rev, at: nowIso(), change: 'exception', note: `user allowed it once: ${tool} ${episode.paths[0] || episode.sig || ''}`.trim() });
     }
     return true;
-  })) {
-    res.denies = res.denies.filter((x) => !exc.has(x.m.id));
-    res.warns = res.warns.filter((x) => !exc.has(x.m.id));
-    res.decision = res.denies.length ? 'deny' : res.warns.length ? 'warn' : 'allow';
+  })) res = whole; // a call made at the same time has used it
+  else if (covered) {
     excuseNote.push(`ENGRAM: the user explicitly allowed an exception for this action, so it is not counted as breaking ${excused.map((x) => `[${x.m.id}] "${clip(x.m.statement, 80)}"`).join(', ')}. The rule applies to subsequent actions.`);
   }
   if (res.decision === 'deny') {
-    out.deny = denyMessage(res.denies);
+    out.deny = [denyMessage(res.denies), ...endedNotes].join('\n');
     const ids = res.denies.map((x) => x.m.id);
     transact(root, (d) => {
       d.counters.blockedActions++;
@@ -958,14 +1149,14 @@ export function preTool(input) {
     });
     return out;
   }
-  const ctx = [...excuseNote];
+  const ctx = [...excuseNote, ...endedNotes];
   if (res.warns.length) {
     ctx.push(warnMessage(res.warns));
     const ids = res.warns.map((x) => x.m.id);
     const evKey = eventKey(input.tool_use_id || `${tool}:${episode.paths.join(',')}:${episode.sig}:${Date.now()}`);
     transact(root, (d) => {
-      if (d.seenEvents.includes(evKey)) return; // the same tool call is counted once
-      d.seenEvents.push(evKey);
+      // The same tool call is counted once. An exception used up just now, for another rule, has noted this call already.
+      if (!excuseNote.length) { if (d.seenEvents.includes(evKey)) return; d.seenEvents.push(evKey); }
       d.counters.warnings++;
       for (const m of d.memories) if (ids.includes(m.id)) {
         m.enforcement.violations++;
@@ -975,45 +1166,6 @@ export function preTool(input) {
         m.history.push({ rev: m.rev, at: nowIso(), change: 'violation', note: `${tool} ${episode.paths[0] || episode.sig || ''}`.trim() });
       }
     });
-  }
-  // Context for this exact moment: rules scoped to the target file, lessons for this command.
-  // A lesson for this exact command is repeated right before it runs, even if it was shown at session start.
-  const triggered = new Set(doc.memories.filter((m) => m.trigger && a.command && runsCommand(a.command, m.trigger.command)).map((m) => m.id));
-  // A read-only command cannot break a rule that only protects writes: `ls -la config` gets no
-  // reminder about "never edit config/prices.json".
-  const writeOnly = a.kind === 'bash' && a.command && isReadOnly(a.command)
-    ? doc.memories.filter((m) => m.enforce?.kind === 'protect_path' && !m.enforce.mode).map((m) => m.id) : [];
-  const hits = rank(doc, buildQuery({ paths: a.paths, tool, command: a.command }), {
-    exclude: new Set([...(sess.injected || []).filter((id) => !triggered.has(id)), ...res.warns.map((w) => w.m.id), ...writeOnly]), limit: 4, minScore: 3,
-  });
-  // Hold: context a PreToolUse hook adds reaches Claude with the tool's result, which is too late
-  // for the first write in a folder with rules of its own, or the first run of a command a lesson
-  // is about. So that first call is stopped once, with what applies as the reason; the retry passes.
-  const changes = FILE_TOOLS.includes(tool) || (a.kind === 'bash' && a.command && !isReadOnly(a.command));
-  if (changes && doc.config.holdFirstWrite !== false && !res.warns.length) {
-    const seen = new Set(sess.injected || []);
-    const applies = (m) => m.scope.paths.length && a.paths.some((p) => matchesAny(p, m.scope.paths));
-    const items = [];
-    for (const h of hits) {
-      // A lesson about one failing form is held only for that form (below), not for the form that works.
-      if (triggered.has(h.m.id)) { if (h.m.enforce?.kind !== 'avoid_command' && !(sess.heldLessons || []).includes(h.m.id)) items.push({ kind: 'lesson', m: h.m }); } else if (applies(h.m) && !seen.has(h.m.id)) items.push({ kind: 'rule', m: h.m });
-    }
-    // A new file: Claude Code loads the folder's own rules files only after the write.
-    const creates = FILE_TOOLS.includes(tool) && a.paths.some((p) => !fs.existsSync(path.join(root, p)));
-    if (creates) for (const m of doc.memories) if (isEffective(m) && m.source.role === 'claude_md' && applies(m) && !seen.has(m.id) && items.length < 8) items.push({ kind: 'rule', m });
-    for (const x of res.avoids || []) if (![...(sess.heldAvoid || []), ...(sess.heldLessons || [])].includes(x.m.id) && !items.some((i) => i.m.id === x.m.id)) items.push({ kind: 'avoid', m: x.m, why: x.why });
-    if (items.length) {
-      const text = holdMessage(items, a, (m) => renderMemory(m));
-      const ids = items.map((i) => i.m.id);
-      sess.injected = [...new Set([...(sess.injected || []), ...items.filter((i) => i.kind === 'rule').map((i) => i.m.id)])];
-      sess.heldLessons = [...new Set([...(sess.heldLessons || []), ...items.filter((i) => i.kind === 'lesson').map((i) => i.m.id)])];
-      sess.heldAvoid = [...new Set([...(sess.heldAvoid || []), ...items.filter((i) => i.kind === 'avoid').map((i) => i.m.id)])];
-      if (input.tool_use_id && scanValue(text).ok) sess.heldEvents = [...(sess.heldEvents || []), { key: eventKey(input.tool_use_id), text }].slice(-3);
-      saveSession(root, sess);
-      markUsed(root, ids);
-      try { transact(root, (d) => { d.counters.holds = (d.counters.holds || 0) + 1; }); } catch { /* a counter only */ }
-      return { root, deny: text, hold: true };
-    }
   }
   if (hits.length) {
     ctx.push(`ENGRAM — applies to this ${a.kind === 'bash' ? 'command' : 'file'}:`);
@@ -1043,11 +1195,24 @@ export function postTool(input) {
   const sess = loadSession(root, input.session_id);
   const out = { root };
   if (EXCEPTION_TOOL_RE.test(tool)) {
-    const g = grantException(root, sess, input.tool_input || {}, recentUserTexts(input.transcript_path, 1)[0]);
+    const latest = latestPerson(input.transcript_path);
+    const g = grantException(root, sess, input.tool_input || {}, latest?.words || '', latest?.which || null);
     saveSession(root, sess);
     out.context = g.ok
       ? `ENGRAM: exception granted for the next matching action only: [${g.rule.id}] "${clip(g.rule.statement, 80)}" on ${g.target}. The rule applies again after that action, and the exception is logged in the rule's history.`
       : `ENGRAM: no exception granted — ${g.why} Follow the rule, or ask the user.`;
+    return out;
+  }
+  if (POLICY_TOOL_RE.test(tool)) {
+    // The policy tool left a predicate the rule's own words do not name unapplied (policyOp). The
+    // journal is readable here: it is applied if the person's latest message names it.
+    const ti = input.tool_input || {};
+    const want = ti.kind ? cleanEnforce(ti) : null;
+    const m = want && load(root).memories.find((x) => x.id === String(ti.id || ''));
+    if (!guarded(m) || sameEnforce(m.enforce, want)) return out;
+    const against = objection(m, want, [latestPersonWords(input.transcript_path)]);
+    out.context = against ? notAppliedNote(m.id, against)
+      : `ENGRAM: the user's latest message names it, so the change was made. ${policyOp(ti, { cwd: input.cwd, userNamed: true })}`;
     return out;
   }
   if (REMEMBER_TOOL_RE.test(tool)) {
@@ -1058,18 +1223,122 @@ export function postTool(input) {
     const ti = input.tool_input || {};
     if (ti.source === 'claude') return out;
     const before = load(root).memories.find((m) => m.id === ids[0]);
-    // A record the hook wrote down from the user's prompt and Claude only completed: its provenance is already settled.
-    const completed = !!(ti.id && before && before.source.authority === 'explicit' && before.source.quote);
-    const v = completed ? { verified: true, quote: before.source.quote }
-      : verifyFromUser(recentUserTexts(input.transcript_path), ti.quote, ti.statement || before?.statement, lastAssistantText(input.transcript_path, { beforeLastUser: true }));
-    let settled = null, auto = [], edits = [], found = [];
+    // A rule that already stood as the user's (or a written one) before this call spoke of it.
+    const stood = standing(before);
+    const byId = !!ti.id && !!before;
+    // The call landed on a record that was there already (the librarian merged it in).
+    const merged = !ti.id && !!before && before.history.length > 1 && before.history[before.history.length - 1].change === 'confirmed';
+    // A record the hook wrote down from the user's prompt and Claude only completed, with its id or
+    // without (then the call's words led to it): its provenance is already settled.
+    const completed = (byId || (stood && !merged)) && before.source.authority === 'explicit' && !!before.source.quote;
+    const inItsWords = completed && !byId && !!ti.quote && (holdsQuote(before.source.quote, ti.quote) || holdsQuote(ti.quote, before.source.quote.replace(/…$/, '')));
+    const broken = stood && byId && !!ti.violation && before.history.length > 1;
+    // "Yes, do that" answers what Claude said right before it, not what Claude proposed later.
+    const times = [], texts = completed && !broken ? [] : recentUserTexts(input.transcript_path, 12, times);
+    let v = completed ? { verified: true, quote: before.source.quote }
+      : verifyFromUser(texts, ti.quote, ti.statement || before?.statement, isAgreement(ti.quote) ? lastAssistantText(input.transcript_path, { beforeQuote: ti.quote }) : '');
+    // A rule that stands needs no proof that it is the user's. What a restatement brings along (an end
+    // date, a break, another rule it replaces) needs words of theirs that are news: not the words the
+    // rule already rests on or the rest of that same message, said long ago, and not the mere fact that
+    // they once said the rule.
+    let restated = false;
+    const latest = latestPersonWords(input.transcript_path);
+    // Newest first: is the newest message of theirs with these words older than the one with the rule's, or the same?
+    // A yes stands at the head of a message ("Yes, and tidy the header too"), and is looked for the way it was
+    // checked. One that answered no proposal proves nothing by itself: there their words held the rule.
+    const holds = (t, quote) => holdsQuote(t, quote) || (!!v.accepted && isAgreement(quote) && agreesIn(t, quote, ti.statement));
+    const place = (quote) => texts.findIndex((t) => (bareYes(quote) && !v.accepted ? verifyFromUser([t], null, ti.statement).verified : holds(t, quote)));
+    const old = (quote, m, replacing = false) => {
+      const base = m.source.quote;
+      if (holds(latest, quote)) return false;
+      // Every "yes, do that" reads alike, so which one a rule rests on cannot be told: the oldest of them counts,
+      // of those said before the rule was recorded. The same words said again later are news.
+      if (bareYes(base)) {
+        if (!replacing && holdsQuote(base, quote)) return true;
+        const at = place(quote), rule = texts.findLastIndex((t, i) => agreesIn(t, base, '') && !(times[i] > Date.parse(m.createdAt)));
+        return at >= 0 && rule >= 0 && at >= rule;
+      }
+      if (base && holdsQuote(base, quote)) return true;
+      const at = place(quote), rule = base ? place(base) : texts.findIndex((t) => verifyFromUser([t], null, m.statement).verified);
+      // "I said never edit X: from today that goes for Y too" repeats the rule of an earlier message and changes it.
+      const again = base && at === rule && texts.slice(rule + 1).some((t) => holdsQuote(t, base));
+      return at >= 0 && rule >= 0 && (base && !again ? at >= rule : at > rule);
+    };
+    const theirs = (m) => ['explicit', 'written'].includes(m.source.authority);
+    const isNews = (m) => (v.quote ? !old(v.quote, m, true) : verifyFromUser([latest], ti.quote, ti.statement).verified);
+    let stale = null;
+    if (stood && merged && v.verified) {
+      if (v.quote) restated = old(v.quote, before);
+      else if (!verifyFromUser([latest], ti.quote, ti.statement).verified) v = { verified: false };
+    } else if (before && !stood && !merged && v.verified) {
+      // The same for a new rule that takes the place of one of theirs: neither the words the old rule rests
+      // on nor what they said before it say that it has changed.
+      stale = load(root).memories.find((m) => before.supersedes.includes(m.id) && theirs(m) && !isNews(m)) || null;
+      if (stale) v = { verified: false };
+    }
+    // Said again, by the user themselves, about a rule addressed by its id.
+    const brokenAgain = broken && !!ti.quote && texts.some((t) => holdsQuote(t, ti.quote)) && !old(ti.quote, before);
+    // What was only Claude's inference and is now found in the user's words.
+    const adopted = !!before && !stood && (merged || byId) && before.source.role === 'claude' && v.verified && !completed;
+    // The person's own words, quoted in this call and found in a message of theirs.
+    const quoted = !completed && v.verified && !!v.quote && !restated;
+    // A call that cannot be traced takes nothing from a rule that already stood: it stays the user's.
+    const untouched = stood && !byId && (!v.verified || restated);
+    // Fields added by id to a rule that stands (a written one, or one kept without its quote): it stays what it is.
+    const kept = stood && byId && !completed && !v.verified;
+    let settled = null, auto = [], edits = [], found = [], held = null;
+    const replaced = [], stands = [], carried = [], lost = [];
+    const asked = (Array.isArray(ti.supersedes) ? ti.supersedes : ti.supersedes ? [ti.supersedes] : []).map(String);
+    // A rule recorded by this call, or set aside by an earlier one that could not be traced: all it replaces, it replaces now.
+    const takesPlace = !!before && !merged && (before.history.length === 1 || (before.lifecycle.state === 'candidate' && !isProvisional(before)));
     const after = transact(root, (d) => {
-      settled = completed ? d.memories.find((x) => x.id === ids[0]) : settleProvenance(d, ids[0], v.verified, v.verified && v.quote && scanValue(v.quote).ok ? v.quote : null);
-      if (settled && v.verified) {
+      const m = d.memories.find((x) => x.id === ids[0]);
+      if (m && adopted) { adoptClaim(m, ti, [v.quote]); m.scope.existed = m.scope.paths.filter((x) => scopePathExists(root, x)); }
+      settled = !m ? null : completed || untouched || kept ? m : settleProvenance(d, ids[0], v.verified, v.verified && v.quote && scanValue(v.quote).ok ? (stood && merged && ti.violation && before.source.quote) || v.quote : null);
+      if (settled) {
+        // What the call asked for beyond the rule's words. On a rule that stood, none of it was
+        // applied when the call ran. It is added here once the restatement is traced to a message the
+        // person typed; a break is counted only when the quote itself is found there (a statement that
+        // matches their words says the rule is theirs, not that they said it was broken).
+        const want = ti.enforce ? cleanEnforce(ti.enforce) : null;
+        if ((merged && ti.violation && quoted) || brokenAgain) countViolation(settled, 'user restated the rule after it was broken');
+        if (stood && !merged && want && !sameEnforce(settled.enforce, want)) {
+          held = objection(settled, want, [latest]);
+          if (!held) { setPredicate(settled, want); if (ti.block === true) settled.enforcement.requested = 'block'; }
+        } else if (stood && merged && !untouched) {
+          fillFromClaim(settled, ti, before.source.quote);
+          if (want && !settled.enforce) { held = objection(settled, want, [v.quote, latest]); if (!held) setPredicate(settled, want); }
+          // "I said hands off src/payments": the place is in the words that were just checked.
+          else if (!settled.enforce && quoted && settled.type !== 'lesson') { const ho = handsOffTarget(root, v.quote); const e = ho?.paths && cleanEnforce({ kind: 'protect_path', paths: ho.paths }); if (e) setPredicate(settled, e); }
+          if (ti.block === true && !held) settled.enforcement.requested = 'block';
+        }
+        if ((merged && stood && !untouched) || adopted) for (const oid of asked) {
+          const o = d.memories.find((x) => x.id === oid && x.id !== settled.id && isEffective(x));
+          if (!o) continue;
+          if (theirs(o) && !isNews(o)) stands.push(o.id); else if (supersede(d, o, settled)) replaced.push(o.id);
+        }
+        // A corrected rule goes on blocking where the one it replaces did: they check the same, or one of them a part
+        // of the other. Only what the user's words rule out, though: not the command they said to use instead.
+        if (v.verified && !untouched && !kept && ti.block !== false && settled.enforcement.requested !== 'block') {
+          for (const o of d.memories) {
+            if (o.supersededBy !== settled.id || !theirs(o) || !o.enforce || o.enforcement.requested !== 'block' || !(takesPlace || asked.includes(o.id))) continue;
+            const words = [v.quote, settled.statement];
+            // Called without a check: the command their sentence rules out is one, as when the prompt hook writes a rule down.
+            const own = !settled.enforce && cleanEnforce(predicateOf(v.quote || settled.statement, []) || {});
+            if (own && (keepsChecks(o.enforce, own) || keepsChecks(own, o.enforce))) setPredicate(settled, own);
+            if (settled.enforce && (keepsChecks(settled.enforce, o.enforce) || (keepsChecks(o.enforce, settled.enforce) && addsOnlyBans(o, settled.enforce, words)))) carried.push(o.id);
+            // Not where they now allow what it ruled out: there is nothing left to block.
+            else if (agrees(settled.statement, o.statement)) lost.push(o.id);
+          }
+          if (carried.length) settled.enforcement.requested = 'block';
+        }
+        if (settled.enforce && settled.enforcement.requested === 'block' && canBlock(settled)) settled.enforcement.level = 'block';
+      }
+      if (settled && v.verified && !untouched && !kept) {
         // Nobody was named: it was said by whoever is at the keyboard, and git knows their name.
         if (!settled.source.saidBy) { const n = userName(root); if (n && scanValue(n).ok) settled.source.saidBy = clip(n, 60); }
         if (v.accepted) settled.history.push({ rev: settled.rev, at: nowIso(), change: 'agreed', note: 'the user accepted what Claude proposed' });
-        auto = autoSupersede(d, settled, v.quote || ti.quote);
+        auto = autoSupersede(d, settled, v.quote);
         found = markConflicts(d, settled);
         edits = applyInstructionEdits(root, d);
       }
@@ -1077,9 +1346,28 @@ export function postTool(input) {
     });
     writeMemoryMd(root, after);
     if (settled) {
-      const lines = [v.verified
-        ? `ENGRAM: [${ids[0]}] ${completed ? 'was completed; it stays' : v.accepted ? 'is what the user agreed to — stored as' : 'matched the user\'s own words — stored as'} the user's explicit ${settled.type}${settled.enforce ? (settled.enforcement.requested === 'block' ? '; its rule now blocks any matching action' : '; its rule can escalate to blocking if broken') : ''}.`
-        : `ENGRAM: [${ids[0]}] could not be traced to the user's own words, so it is stored as an unconfirmed inference (advisory only, never enforced). If the user did say it, ask them to confirm.`];
+      const off = !isEffective(settled) && !isProvisional(settled);
+      const lines = [stale
+        ? `ENGRAM: the words quoted for [${ids[0]}] are those [${stale.id}] rests on, or the user typed them before that rule, so they do not say that it has changed: [${stale.id}] stands, and [${ids[0]}] is stored as an unconfirmed inference (advisory only, never enforced). If the user has changed their mind since, quote the sentence that says so.`
+        : v.verified && off && !untouched && !kept
+        ? `ENGRAM: [${ids[0]}] matched the user's own words, but it is not in force (${settled.lifecycle.state.replace('_', ' ')}${settled.lifecycle.reason ? `: ${clip(settled.lifecycle.reason, 140)}` : ''}).`
+        : restated
+        ? `ENGRAM: [${ids[0]}] already rests on those words of the user's, and their latest message does not repeat them, so nothing about it was changed. For anything new (an end, a break, a check), quote the words that say it.`
+        : kept
+        ? `ENGRAM: [${ids[0]}] was completed; it stays ${settled.source.authority === 'written' ? 'a written rule of this project' : `the user's ${settled.type}`}${settled.enforce && settled.enforcement.requested === 'block' ? '; it blocks any matching action' : ''}.`
+        : untouched
+        ? `ENGRAM: [${ids[0]}] could not be traced to the user's own words this time. It already is ${settled.source.authority === 'written' ? 'a written rule of this project' : 'the user\'s rule'} and stands exactly as it was: nothing about it was changed (no count of a break, no new check, no blocking).`
+        : v.verified
+          ? `ENGRAM: [${ids[0]}] ${completed && !inItsWords ? 'was completed; it stays' : v.accepted ? 'is what the user agreed to — stored as' : 'matched the user\'s own words — stored as'} the user's explicit ${settled.type}${settled.enforce ? (settled.enforcement.requested === 'block' ? '; its rule now blocks any matching action' : '; its rule can escalate to blocking if broken') : ''}.`
+          : `ENGRAM: [${ids[0]}] could not be traced to the user's own words, so it is stored as an unconfirmed inference (advisory only, never enforced). If the user did say it, call remember again with their whole sentence as quote, or ask them to confirm.`];
+      if (adopted && normalizeStatement(settled.statement) !== normalizeStatement(before.statement)) lines.push(`It now reads: "${clip(settled.statement, 200)}".`);
+      if (merged && stood && !untouched && ti.statement && reworded(ti.statement, settled.statement)) lines.push(`Its wording and what it checks stay as they were: "${clip(settled.statement, 120)}". If the user changed the rule, call remember again with their words and supersedes:["${ids[0]}"].`);
+      if (held) lines.push(notAppliedNote(ids[0], held));
+      if ((merged && ti.violation && !quoted && (restated || !untouched)) || (broken && !brokenAgain)) lines.push(`ENGRAM: no break of [${ids[0]}] was counted: the call gave no words of the user's, found in a message they typed, that say it was broken.`);
+      if (replaced.length) lines.push(`It replaced (no longer applies): ${replaced.join(', ')}.`);
+      for (const id of stands) lines.push(`ENGRAM: the user's rule [${id}] stands: the words quoted are those it rests on, or older. To replace it, quote the sentence that says it has changed.`);
+      if (carried.length) lines.push(`The rule it replaced (${carried.join(', ')}) blocked, so this one blocks too. If the user only wants a reminder, call policy with {id:"${ids[0]}", block:false}.`);
+      if (lost.length) lines.push(`Note: the rule it replaced (${lost.join(', ')}) blocked and this one does not, because it ${settled.enforce ? 'does not check the same' : 'has nothing to check'}. Ask the user whether it should block; if yes, call policy with {id:"${ids[0]}", block:true${settled.enforce ? '' : ', kind, and the paths or commands it forbids'}}.`);
       if (auto.length) lines.push(`It replaced what still told the reader to use the old way: ${auto.join(', ')}.`);
       if (edits.length) lines.push('ENGRAM updated the project instructions to match:', ...editNotes(edits));
       for (const { m } of found) lines.push(`ENGRAM: ${conflictText(settled, m)}`);
@@ -1180,6 +1468,30 @@ export function failure(input) {
   return out;
 }
 
+/** The person's latest message so far, as a key: 'none' when they have said nothing yet, null when the journal cannot say. */
+function lastSaid(transcriptPath) {
+  const latest = latestPerson(transcriptPath);
+  return latest ? eventKey(latest.which) : transcriptPath && fs.existsSync(transcriptPath) ? 'none' : null;
+}
+/**
+ * The turn ends, and with it the request the person made: an exception they allowed for it and did
+ * not use, and what was noticed about their message, end here. A turn that a report or another
+ * session starts afterwards finds none of it.
+ */
+function endRequest(root, sess, transcriptPath) {
+  const open = sess.requestOpen === true || sess.exceptionFor?.length || sess.exceptionGrant || sess.flagged || sess.strongDecision || sess.acceptedProposal;
+  // The person's latest message so far, when the journal can say: only a later one is a new request.
+  // It can be one they typed while Claude worked in a turn a report had started.
+  const closedOn = lastSaid(transcriptPath);
+  // (A session file of 1.1.1 does not say whether a request is open: it is over now.)
+  if (!open && (sess.requestOpen === false ? sess.closedOn === closedOn : !closedOn)) return;
+  sess.requestOpen = false;
+  sess.closedOn = closedOn;
+  sess.exceptionFor = []; sess.exceptionPaths = []; sess.exceptionCommands = []; sess.exceptionGrant = null;
+  sess.flagged = false; sess.strongDecision = false; sess.acceptedProposal = null;
+  saveSession(root, sess);
+}
+
 export function stop(input) {
   const root = projectRoot(input.cwd);
   const sess = loadSession(root, input.session_id);
@@ -1206,15 +1518,15 @@ export function stop(input) {
   }
   // Only a strong signal ("from now on", "never", "we decided", a correction) is worth an extra turn;
   // weaker cues already got a hint with the prompt. An unneeded nudge costs the user an extra reply.
-  if (!sess.flagged || !sess.strongDecision || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active || sess.captured?.length) return { root };
+  if (!sess.flagged || !sess.strongDecision || sess.rememberedThisTurn || sess.stopNudged || input.stop_hook_active || sess.captured?.length) { endRequest(root, sess, input.transcript_path); return { root }; }
   sess.stopNudged = true;
   saveSession(root, sess);
   return {
     root,
     block: sess.acceptedProposal
       ? `ENGRAM: the user agreed to what you proposed ("${sess.acceptedProposal}"), and nothing was recorded. If that settles a lasting rule or decision, call the engram remember tool now (statement = what was agreed, quote = the user's reply, source "user"). If it only concerned this task, end your turn now without another message.`
-      : 'ENGRAM: the user\'s last message looked like it set a lasting decision, rule or preference, and nothing was recorded. '
-      + 'If it is one, call the engram remember tool now (statement, reason, type, scope, expires, quote). If it was a one-off instruction, end your turn now without another message.',
+      : 'ENGRAM: the last message the user typed themselves (not a task report, a hand-back or another session\'s message) looked like it set a lasting decision, rule or preference, and nothing was recorded. '
+      + 'If it is one, call the engram remember tool now (statement, reason, type, scope, expires, quote from that message). If it was a one-off instruction, end your turn now without another message.',
   };
 }
 
@@ -1254,18 +1566,31 @@ export function rememberOp(args, { cwd } = {}) {
       // Completing a record that exists (one the hook wrote down, or a rule in force): same record, more fields.
       const target = args.id ? d.memories.find((m) => m.id === String(args.id)) : null;
       // Claude recording, in its own words, a sentence the hook already wrote down: one record, not two.
-      const twin = target || d.memories.find((m) => isProvisional(m) && m.provisional.by === 'scribe' && verifyFromUser([m.source.quote], args.quote, args.statement).verified);
+      // The quote may hold more of the message than the one sentence that was written down.
+      const whole = (m) => !!args.quote && holdsQuote(args.quote, String(m.source.quote || '').replace(/…$/, ''));
+      const saysIt = (m) => verifyFromUser([m.source.quote], null, args.statement).verified;
+      const twin = target || d.memories.find((m) => isProvisional(m) && m.provisional.by === 'scribe' && (verifyFromUser([m.source.quote], args.quote, args.statement).verified || (whole(m) && saysIt(m))));
       if (twin && isProvisional(twin)) {
         const quote = twin.source.quote;
-        const sameWords = verifyFromUser([quote], args.quote || quote, args.statement || twin.statement).verified;
+        // Claude may put the rule in its own words: with the user's sentence as the quote, or in words that
+        // still say the same. A piece of the sentence ("deploy to production" out of "ask me before you
+        // deploy to production") is no ground for other words.
+        const most = !!args.quote && holdsQuote(quote, args.quote) && normText(args.quote).length >= 0.8 * normText(quote).length;
+        const sameWords = !args.statement || most || whole(twin) || saysIt(twin);
+        const want = args.enforce ? cleanEnforce(args.enforce) : null;
+        // A check that came from the user's own words is theirs already.
+        const waits = !!want && guarded(twin) && !sameEnforce(twin.enforce, want) && !!objection(twin, want, []);
+        if (waits) args = { ...args, block: undefined };
         args = {
           ...args, type: args.type || twin.type, statement: sameWords && args.statement ? args.statement : twin.statement, reason: args.reason || twin.reason,
           by: args.by || (twin.source.by !== 'user' ? twin.source.by : undefined), scope: args.scope?.paths?.length || args.scope?.keywords?.length ? args.scope : twin.scope,
-          expires: args.expires?.length ? args.expires : twin.expires, enforce: args.enforce || twin.enforce, confidence: 'high',
+          expires: args.expires?.length ? args.expires : twin.expires, enforce: (!waits && args.enforce) || twin.enforce, confidence: 'high',
         };
         libForget(d, twin.id);
-        const res = libRemember(d, args, { authority: 'explicit', role: 'user' });
-        res.record.source.quote = quote;
+        const res = libRemember(d, args, { authority: 'explicit', role: 'user', words: [quote] });
+        // Folded into a rule that stood before, it keeps the words that rule was made with.
+        if (['created', 'superseded'].includes(res.action) || !res.record.source.quote) res.record.source.quote = quote;
+        res.wordingKept = !sameWords; res.predicateWaits = waits;
         if (twin.source.saidBy) res.record.source.saidBy = twin.source.saidBy;
         res.completed = twin.id;
         res.record.scope.existed = res.record.scope.paths.filter((p) => scopePathExists(root, p));
@@ -1274,26 +1599,45 @@ export function rememberOp(args, { cwd } = {}) {
       if (target) {
         // A rule in force: fields are added; its wording changes only when the new wording is still what was said.
         const m = target;
-        const sameWords = !args.statement || verifyFromUser([m.source.quote || '', m.statement], args.quote, args.statement).verified;
+        // A rule of the user's says what they said. In the turn they said it Claude may put it in its own
+        // words (above); afterwards a call completes the rule and does not reword it. No check of the new
+        // wording can be trusted here: the same words in another order can say the opposite, and the
+        // wording is also what a new check is held against (objection()).
+        const sameWords = !args.statement || normalizeStatement(args.statement) === normalizeStatement(m.statement)
+          || (!standing(m) && verifyFromUser([m.source.quote || '', m.statement], args.quote, args.statement).verified);
         const rec = buildRecord({ ...args, type: args.type || m.type, statement: sameWords && args.statement ? args.statement : m.statement }, { authority: m.source.authority, role: m.source.role });
         if (sameWords && args.statement) m.statement = rec.statement;
         if (args.reason) m.reason = rec.reason;
-        if (args.type) m.type = rec.type;
+        // On a rule that stands a call fills in what is missing. Where the rule applies, what kind of rule it
+        // is and who said it are not Claude's to replace: any of them can put the rule out of sight.
+        const fixed = standing(m), kept = [];
+        if (args.type && rec.type !== m.type) { if (!fixed || (sameFamily(rec.type, m.type) && rec.type !== 'lesson')) m.type = rec.type; else kept.push('type'); }
         if (args.subject) m.subject = rec.subject;
-        if (rec.scope.paths.length || rec.scope.keywords.length) m.scope = { ...m.scope, ...rec.scope, existed: rec.scope.paths.filter((x) => scopePathExists(root, x)) };
+        if (rec.scope.paths.length || rec.scope.keywords.length) {
+          const paths = !fixed ? rec.scope.paths : m.scope.paths.length ? [...new Set([...m.scope.paths, ...rec.scope.paths])].slice(0, 20)
+            : !unnamedTargets({ paths: rec.scope.paths }, [m.source.quote, m.statement]).length ? rec.scope.paths : (kept.push('scope'), []);
+          const keywords = fixed ? [...new Set([...m.scope.keywords, ...rec.scope.keywords])].slice(0, 12) : rec.scope.keywords;
+          m.scope = { ...m.scope, ...rec.scope, keywords, paths: fixed && !paths.length ? m.scope.paths : paths };
+          m.scope.existed = m.scope.paths.filter((x) => scopePathExists(root, x));
+        }
         if (rec.expires.length) m.expires = rec.expires;
-        if (rec.enforce) { m.enforce = rec.enforce; if (m.enforcement.level === 'none') m.enforcement.level = 'advisory'; delete m.askFolder; }
+        // What a rule of the user's checks changes only on their words. A predicate the rule's own
+        // words name is applied here; any other waits for the hook after this call, which can read
+        // the user's latest message (and the block request of the call waits with it).
+        const waits = !!rec.enforce && standing(m) && !sameEnforce(m.enforce, rec.enforce) && !!objection(m, rec.enforce, []);
+        if (rec.enforce && !waits) setPredicate(m, rec.enforce);
         if (rec.aliases.length) m.aliases = [...new Set([...(m.aliases || []), ...rec.aliases])].slice(0, 12);
-        if (rec.decidedOn) m.decidedOn = rec.decidedOn;
-        if (args.by) m.source.by = rec.source.by;
-        if (args.block === true) m.enforcement.requested = 'block';
-        m.rev++; m.history.push({ rev: m.rev, at: nowIso(), change: 'revised', note: sameWords ? 'completed' : 'completed (wording kept: the new wording was not what was said)', statement: m.statement });
-        const superseded = [];
+        if (rec.decidedOn && rec.decidedOn !== m.decidedOn) { if (!fixed || !m.decidedOn) m.decidedOn = rec.decidedOn; else kept.push('decidedOn'); }
+        if (args.by && rec.source.by !== m.source.by) { if (!fixed) m.source.by = rec.source.by; else kept.push('by'); }
+        if (args.block === true && !waits) m.enforcement.requested = 'block';
+        m.rev++; m.history.push({ rev: m.rev, at: nowIso(), change: 'revised', note: sameWords ? 'completed' : 'completed (wording kept)', statement: m.statement });
+        const superseded = [], later = [];
         for (const id of (Array.isArray(args.supersedes) ? args.supersedes : args.supersedes ? [args.supersedes] : []).map(String)) {
           const o = d.memories.find((x) => x.id === id && isEffective(x));
-          if (o && supersede(d, o, m)) superseded.push(o.id);
+          // What is only inferred ends no rule of the user's: the hook after this call looks for their words first.
+          if (o && standing(o) && !standing(m)) later.push(o.id); else if (o && supersede(d, o, m)) superseded.push(o.id);
         }
-        return finishRemember(root, d, { action: 'completed', record: m, superseded, related: [], wordingKept: !sameWords }, args);
+        return finishRemember(root, d, { action: 'completed', record: m, superseded, later, related: [], wordingKept: !sameWords, predicateWaits: waits, kept }, args);
       }
       const res = libRemember(d, args, { authority: fromUser ? 'claimed' : 'inferred', role: fromUser ? 'user' : 'claude' });
       return finishRemember(root, d, res, args);
@@ -1309,9 +1653,13 @@ export function rememberOp(args, { cwd } = {}) {
 /** After the Librarian stored a record: what only a look at the project can add. Runs inside the transaction. */
 function finishRemember(root, d, res, args) {
   const rec = res.record;
+  // Changed by Claude on its own account: what the record holds now is no longer only what the refused claim gave.
+  if (args.source === 'claude') delete rec.source.unproven;
   // A hands-off rule ("leave billing alone") is only checkable once it names a place.
   if (!rec.enforce && isEffective(rec) && rec.type !== 'lesson') {
-    const ho = handsOffTarget(root, `${rec.statement}. ${args.quote || ''}`);
+    // For a rule that stood before this call, only its own words: the quote of the call has not been checked yet.
+    const fresh = ['created', 'superseded'].includes(res.action);
+    const ho = handsOffTarget(root, `${rec.statement}. ${(fresh ? args.quote : rec.source.quote) || ''}`);
     if (ho?.paths) {
       rec.enforce = cleanEnforce({ kind: 'protect_path', paths: ho.paths });
       if (rec.enforce) { rec.enforcement.level = 'advisory'; if (!rec.scope.paths.length) rec.scope.paths = ho.paths; res.derived = ho.paths; }
@@ -1334,12 +1682,16 @@ function rememberReport(root, r, args) {
   const m = r.record;
   const lines = [`id: ${m.id}`, `${r.action}: ${renderMemory(m)}`];
   if (r.completed) lines.push(`This completes ${r.completed}, which ENGRAM had written down from the user's own words; it is stored as the user's explicit ${m.type}.`);
-  if (r.wordingKept) lines.push('The wording was kept as it was: the new wording is not what the user said. To change what a rule says, record the new rule with supersedes.');
-  if (r.derived) lines.push(`Hands-off rule: ENGRAM derived what it protects from the words (${r.derived.join(', ')}), so an edit there can be stopped. If the user meant another folder, correct it with remember {id:"${m.id}", enforce:{…}}.`);
+  if (r.wordingKept && !['explicit', 'written'].includes(m.source.authority)) lines.push('The wording stays as it was until ENGRAM has found the user\'s words for the new one; its note after this call says how the record reads then.');
+  else if (r.wordingKept) lines.push('The wording was kept as it was: a rule keeps the wording it was recorded with. If the user now says it differently, record the new rule in their words with supersedes.');
+  if (r.kept?.length) lines.push(`Not changed, because this rule already stands: ${r.kept.join(', ')}. If the user now says it differently, record the new rule in their words with supersedes.`);
+  if (r.predicateWaits) lines.push(`The new check was not applied yet: this rule is the user's, and a new check for it must be named in its own words or in the user's latest message, and must keep what the rule checks now. ENGRAM's note after this call says whether the rule was changed. Until then [${m.id}] checks what it checked before.`);
+  if (r.derived) lines.push(`Hands-off rule: ENGRAM derived what it protects from the words (${r.derived.join(', ')}), so an edit there can be stopped. If the user meant another folder, record the rule again in their words, with that folder and supersedes:["${m.id}"].`);
   if (r.askFolder) lines.push(askFolderText(m));
   for (const c of r.conflicts || []) lines.push(conflictText(m, c));
   if (r.alreadyMet) lines.push(`This end condition is already met (${clip(r.alreadyMet, 140)}), so the rule was stored as expired and will not be applied. Tell the user; if they meant a different condition, call remember again with it.`);
   if (r.superseded.length) lines.push(`Replaced (no longer applies): ${r.superseded.join(', ')}`);
+  if (r.later?.length) lines.push(`Not replaced yet: ${r.later.join(', ')}. A rule of the user's ends only with words of theirs; ENGRAM's note after this call says whether it did.`);
   const contra = isEffective(m) ? contradicted(doc, m, args.quote) : [];
   if (contra.length) lines.push(`These still say what the new rule replaces (${contra.word}). If it replaces them, call remember again with supersedes:[ids] — for a CLAUDE.md/AGENTS.md line, ENGRAM then rewrites that line in place once the rule is confirmed as the user's words:`, ...contra.map((x) => `- [${x.id}]${x.source.role === 'claude_md' ? ` ${x.source.by}` : ''} ${clip(x.statement, 120)}`));
   if (r.related.length) lines.push('Related memories (if the new one replaces any, call remember again with supersedes:[id]):', ...r.related.map((x) => `- [${x.id}] ${x.statement}`));
@@ -1636,7 +1988,12 @@ export function metricsOp({ cwd } = {}) {
   return lines.join('\n');
 }
 
-export function policyOp({ id, block = null, kind = null, paths = null, mode = null, commands = null, contains = null, command = null, prerequisite = null } = {}, { cwd } = {}) {
+/**
+ * A new predicate for a rule of the user's is applied only when the rule's own words name what it
+ * checks. Otherwise nothing of the call is applied here, and the hook that runs after the tool
+ * decides on the user's latest message: it calls again with `userNamed` when that message names it.
+ */
+export function policyOp({ id, block = null, kind = null, paths = null, mode = null, commands = null, contains = null, command = null, prerequisite = null } = {}, { cwd, userNamed = false } = {}) {
   const root = projectRoot(cwd);
   let msg = `No memory with id ${id}.`;
   transact(root, (d) => {
@@ -1645,9 +2002,14 @@ export function policyOp({ id, block = null, kind = null, paths = null, mode = n
     if (kind) {
       const e = cleanEnforce({ kind, paths, mode, commands, contains, command, prerequisite });
       if (!e) { msg = 'Invalid rule predicate.'; return; }
+      if (!userNamed && guarded(m) && !sameEnforce(m.enforce, e) && objection(m, e, [])) {
+        msg = `Request recorded for [${m.id}]. This rule is the user's: a new check for it must be named in its own words or in the user's latest message, and must keep what the rule checks now. ENGRAM's note after this call says whether the rule was changed. Until then nothing about [${m.id}] has changed.`;
+        return;
+      }
       m.enforce = e; if (m.enforcement.level === 'none') m.enforcement.level = 'advisory';
     }
     // Keep the stored level in step with what the guardian will do, so status and memory.json agree.
+    if (block === true && !m.enforce) { msg = `[${m.id}] has nothing to check yet, so it cannot block, and nothing was changed. Call policy again with block:true and the check: kind protect_path with paths, or forbid_command with commands.`; return; }
     if (block === true) { m.enforcement.requested = 'block'; if (canBlock(m)) m.enforcement.level = 'block'; }
     if (block === false) { m.enforcement.requested = null; m.enforcement.violations = 0; m.enforcement.level = m.enforce ? 'advisory' : 'none'; }
     m.rev++; m.history.push({ rev: m.rev, at: nowIso(), change: 'policy', note: `${kind || ''} ${block === true ? 'block' : block === false ? 'reset to advisory' : ''}`.trim() });

@@ -4,9 +4,20 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+// A hook has seconds, and one that runs out of time blocks nothing. Inside `within(ms, …)` no call starts once
+// the time is up and none runs past it: what could not be asked is null, like any other failure.
+let until = Infinity;
+export function within(ms, ask) {
+  const was = until;
+  until = Math.min(was, Date.now() + ms);
+  try { return ask(); } finally { until = was; }
+}
+export const outOfTime = () => Date.now() >= until;
+const allowed = (timeout) => { if (outOfTime()) throw new Error('out of time'); return Math.max(1, Math.min(timeout, until - Date.now())); };
+
 export function git(root, args, timeout = 3000) {
   try {
-    return execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execFileSync('git', args, { cwd: root, encoding: 'utf8', timeout: allowed(timeout), stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
     return null;
   }
@@ -14,7 +25,7 @@ export function git(root, args, timeout = 3000) {
 
 /** Exit status of a git query (for commands that answer by status, such as `diff --quiet`). */
 export function gitOk(root, args, timeout = 4000) {
-  try { execFileSync('git', args, { cwd: root, stdio: 'ignore', timeout }); return true; } catch { return false; }
+  try { execFileSync('git', args, { cwd: root, stdio: 'ignore', timeout: allowed(timeout) }); return true; } catch { return false; }
 }
 
 /** The name git would put on a commit here (who is at the keyboard), or null. */
@@ -70,10 +81,7 @@ export function branchMerged(root, branch, into) {
       return ff ? { state: 'met', evidence: `${branch} was fast-forward merged into ${target}` }
         : { state: 'not_met', evidence: `${branch} and ${target} point at the same commit (nothing merged yet)` };
     }
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', src, tgt], { cwd: root, stdio: 'ignore', timeout: 3000 });
-      return { state: 'met', evidence: `${branch} is contained in ${target}` };
-    } catch { /* fall through to merge-commit search */ }
+    if (gitOk(root, ['merge-base', '--is-ancestor', src, tgt], 3000)) return { state: 'met', evidence: `${branch} is contained in ${target}` };
   }
   const log = git(root, ['log', tgt, '--merges', '--format=%s', '-n', '400']);
   if (log) {

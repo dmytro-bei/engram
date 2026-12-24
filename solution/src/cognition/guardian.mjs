@@ -3,11 +3,12 @@
 // validated predicate kinds (schema.cleanEnforce), evaluated by fixed functions.
 import { relToRoot, matchesAny, escapeRe } from '../core/util.mjs';
 import path from 'node:path';
-import { writeTargets, readTargets, runsCommand, commands, cdDirs } from '../core/shell.mjs';
+import { writeTargets, readTargets, runsCommand, commands, cdDirs, withoutHeredocs } from '../core/shell.mjs';
 import { isEffective } from '../core/schema.mjs';
 
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
+const MOST_PLACES = 1500;
 /** Normalize a tool call into the facts policies look at. */
 export function describeAction(root, toolName, input = {}) {
   const a = { tool: toolName, kind: 'other', paths: [], rawPaths: [], readPaths: [], content: '', command: null };
@@ -23,10 +24,12 @@ export function describeAction(root, toolName, input = {}) {
   } else if (toolName === 'Bash') {
     a.kind = 'bash';
     a.command = String(input.command || '');
-    a.rawPaths = writeTargets(a.command);
-    rawReads = readTargets(a.command);
     // `cd sub && echo x > ../file`: also resolve relative targets against every cd'd directory.
-    const dirs = cdDirs(a.command);
+    let dirs = [];
+    const look = (cmd) => { a.rawPaths = [...new Set(writeTargets(cmd))]; rawReads = [...new Set(readTargets(cmd))]; dirs = [...new Set(cdDirs(cmd))]; return (dirs.length + 1) * (a.rawPaths.length + rawReads.length) > MOST_PLACES; };
+    // Each place costs a few file-system lookups, and the hook has seconds, not minutes. Text that a
+    // command only writes into a file ("<item>" in a page of XML) names no places, so it goes first.
+    if (look(a.command) && look(withoutHeredocs(a.command))) { a.unread = true; dirs = []; a.rawPaths = a.rawPaths.slice(0, MOST_PLACES); rawReads = rawReads.slice(0, MOST_PLACES); }
     const withDirs = (list) => { const extra = []; for (const t of list) if (!path.isAbsolute(t)) for (const d of dirs) extra.push(path.join(path.resolve(root, d), t)); return [...list, ...extra]; };
     if (dirs.length) { a.rawPaths = withDirs(a.rawPaths); rawReads = withDirs(rawReads); }
   } else if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
@@ -45,7 +48,8 @@ export function describeAction(root, toolName, input = {}) {
   return a;
 }
 
-function contentHits(content, words) {
+/** Which of these texts stand in the content as words of their own? */
+export function contentHits(content, words) {
   return words.filter((w) => new RegExp(`(^|[^A-Za-z0-9_$])${escapeRe(w)}($|[^A-Za-z0-9_])`).test(content));
 }
 

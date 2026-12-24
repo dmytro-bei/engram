@@ -67,7 +67,7 @@ const TOOLS = [
   { name: 'history', description: 'Timeline of how memories changed (created, confirmed, superseded, expired, violations).', inputSchema: { type: 'object', properties: { subject: str('Subject key or memory id') } } },
   { name: 'replay', description: 'Replay recorded moments with and without a memory and report whether it changes the outcome. prune=true retires inferred/learned memories that never matter.', inputSchema: { type: 'object', properties: { id: str('Memory id (default: all)'), prune: { type: 'boolean' } } } },
   { name: 'reconcile', description: 'Re-check every memory against the project now (expiry conditions, evidence, moved files).', inputSchema: { type: 'object', properties: {} } },
-  { name: 'policy', description: 'Change a memory\'s rule: set a predicate, request blocking (block:true, only when the user asks) or reset to advisory (block:false).', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), block: { type: 'boolean' }, kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'], description: 'protect_path: what is forbidden' }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } } } },
+  { name: 'policy', description: 'Change a memory\'s rule: set a predicate, request blocking (block:true, only when the user asks) or reset to advisory (block:false). A new predicate for a rule of the user\'s is applied only if the rule\'s own words or the user\'s latest message name what it checks (path, command, text); ENGRAM\'s note after the call says whether it was.', inputSchema: { type: 'object', required: ['id'], properties: { id: str('Memory id'), block: { type: 'boolean' }, kind: { type: 'string', enum: ENFORCE_KINDS }, paths: { type: 'array', items: { type: 'string' } }, mode: { type: 'string', enum: ['write', 'read', 'any'], description: 'protect_path: what is forbidden' }, commands: { type: 'array', items: { type: 'string' } }, contains: { type: 'array', items: { type: 'string' } }, command: { type: 'string' }, prerequisite: { type: 'string' } } } },
   { name: 'import', description: 'Import existing memory files (Claude auto-memory format: one .md per fact with name/description/type frontmatter) from a folder. Reports duplicates; secrets are refused.', inputSchema: { type: 'object', required: ['dir'], properties: { dir: str('Folder holding the memory .md files') } } },
   { name: 'metrics', description: 'Counters and hook latencies (no content).', inputSchema: { type: 'object', properties: {} } },
   { name: 'twin', description: 'Rebuild and show the project profile (languages, package manager, test setup) used for staleness checks.', inputSchema: { type: 'object', properties: {} } },
@@ -113,7 +113,7 @@ rl.on('line', (line) => {
   if (id === undefined) return; // notification
   try {
     switch (method) {
-      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.1.1' } });
+      case 'initialize': return reply(id, { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'engram', version: '1.1.2' } });
       case 'ping': return reply(id, {});
       case 'tools/list': return reply(id, { tools: TOOLS });
       case 'tools/call': {

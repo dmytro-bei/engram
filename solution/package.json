@@ -1,6 +1,6 @@
 {
   "name": "engram-claude-plugin",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "description": "ENGRAM: self-evolving project memory for Claude Code (plugin source). No runtime dependencies.",
   "license": "MIT",

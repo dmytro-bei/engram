@@ -84,6 +84,9 @@ export function stem(w) {
 
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
 
+/** The words of a text in a row, without case or punctuation: for "is this in there, word for word?" */
+export const normText = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+
 export function tokenize(text, { keepStop = false } = {}) {
   const out = [];
   for (const raw of String(text || '').normalize('NFC').toLowerCase().split(/[^\p{L}\p{M}\p{N}_@.-]+/u)) {

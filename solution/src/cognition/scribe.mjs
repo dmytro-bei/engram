@@ -14,6 +14,7 @@
 // The prompt it is given holds the person's words only: the engine drops reports, reminders and other
 // sessions' messages first (observer.humanWords), so nothing here has to guess whose a sentence is.
 import { withoutPastes } from './observer.mjs';
+import { straight, codeRuledOut } from './wording.mjs';
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +37,7 @@ const WORK_VERB = /^(?:fix|add|remove|delete|run|update|upgrade|make(?! sure)|sh
 
 /** Sentences of a prompt, without pasted blocks. */
 export function sentencesOf(prompt) {
-  return withoutPastes(prompt)
+  return withoutPastes(straight(prompt))
     .split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim().replace(LEAD_IN, '').trim()).filter(Boolean);
 }
 
@@ -272,7 +273,7 @@ export function handsOffTarget(root, s) {
 /** A checkable rule the sentence itself spells out, or null. Never guesses a content rule. */
 export function predicateOf(s, paths) {
   if (paths.length) return { kind: 'protect_path', paths };
-  const cmds = [...s.matchAll(/`([^`]{2,120})`/g)].map((m) => m[1]).filter((c) => /^(?:\.\/)?[a-z][\w.-]*( [\w:./@=-]+){1,4}$/.test(c));
+  const cmds = codeRuledOut(s).filter((c) => /^(?:\.\/)?[a-z][\w.-]*( [\w:./@=-]+){1,4}$/.test(c));
   if (cmds.length && /\b(?:never|don'?t|do not|must not|stop|avoid)\s+(?:\w+\s+){0,2}?(?:run|use|call|execut|invok)\w*\b/i.test(s)) return { kind: 'forbid_command', commands: cmds };
   const swap = swapOf(s);
   if (swap && /^[\w.@+-]+$/.test(swap.not)) return { kind: 'forbid_command', commands: [swap.not] };
@@ -321,7 +322,9 @@ export function draft(root, s, next = '', { today = new Date() } = {}) {
 
 /** The lasting sentences of a prompt, each with the sentence after it (which may give its reason or end). */
 export function lastingIn(prompt) {
-  const p = String(prompt || '').replace(/```[\s\S]*?```/g, ' ');
+  // Pasted blocks go first: a fence line inside one would pair with a fence the person typed, and take
+  // the block's own tag with it.
+  const p = withoutPastes(straight(prompt)).replace(/```[\s\S]*?```/g, ' ');
   if (p.trim().startsWith('/')) return [];
   // A list of chores ("1. bump deps 2. don't modify the scripts 3. run tests") is a task, not a
   // policy, unless one of its items says so in so many words.

@@ -38,7 +38,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__plugin_engram_engram__remember|mcp__plugin_engram_engram__exception",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__plugin_engram_engram__remember|mcp__plugin_engram_engram__exception|mcp__plugin_engram_engram__policy",
         "hooks": [
           {
             "type": "command",
